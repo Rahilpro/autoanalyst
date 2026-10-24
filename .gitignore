@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+.env
+data_lake/
+.autoanalyst_cache/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+
+# macOS files
+.DS_Store
+
+# Large datasets (keep locally)
+data/
+
+# Generated evaluation results
+eval/results/
+
+# Generated Graphify index
+graphify-out/
+
+# Local environment configurations
+.env.*
+!.env.example
