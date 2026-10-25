@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS audit (
 """
 
 
+class ReviewConflict(ValueError):
+    """The run no longer has a pending review decision to make."""
+
+
 def _connect(db: Path) -> sqlite3.Connection:
     db.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db, timeout=10)
@@ -70,7 +74,7 @@ def pending_reviews(db: Path) -> list[dict]:
     with closing(_connect(db)) as con:
         rows = con.execute(
             "SELECT r.*, v.status AS review_status FROM runs r JOIN reviews v USING(run_id) "
-            "WHERE v.status='pending' ORDER BY r.created_at").fetchall()
+            "WHERE v.status='pending' AND r.status='pending_review' ORDER BY r.created_at").fetchall()
     return [dict(r) for r in rows]
 
 
@@ -79,16 +83,26 @@ def decide(db: Path, run_id: str, decision: str, reviewer: str, comment: str = "
         raise ValueError("decision must be 'approved' or 'rejected'")
     if not reviewer.strip():
         raise ValueError("reviewer name is required for the audit trail")
-    if get_run(db, run_id) is None:
-        raise KeyError(run_id)
     with closing(_connect(db)) as con, con:
-        con.execute(
-            "INSERT INTO reviews(run_id, status, reviewer, comment, updated_at) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(run_id) DO UPDATE SET status=excluded.status, reviewer=excluded.reviewer, "
-            "comment=excluded.comment, updated_at=excluded.updated_at",
-            (run_id, decision, reviewer, comment, time.time()))
-        con.execute("UPDATE runs SET status=? WHERE run_id=?", (decision, run_id))
-    add_audit(db, run_id, reviewer, decision, comment)
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute(
+            "SELECT r.status, v.status AS review_status FROM runs r "
+            "LEFT JOIN reviews v USING(run_id) WHERE r.run_id=?", (run_id,)).fetchone()
+        if row is None:
+            raise KeyError(run_id)
+        if row["status"] != "pending_review" or row["review_status"] != "pending":
+            raise ReviewConflict("run is not pending review")
+        now = time.time()
+        cur = con.execute(
+            "UPDATE reviews SET status=?, reviewer=?, comment=?, updated_at=? "
+            "WHERE run_id=? AND status='pending'", (decision, reviewer, comment, now, run_id))
+        if cur.rowcount != 1:
+            raise ReviewConflict("run is not pending review")
+        cur = con.execute("UPDATE runs SET status=? WHERE run_id=? AND status='pending_review'", (decision, run_id))
+        if cur.rowcount != 1:
+            raise ReviewConflict("run is not pending review")
+        con.execute("INSERT INTO audit(run_id, ts, actor, action, detail) VALUES (?,?,?,?,?)",
+                    (run_id, now, reviewer, decision, comment))
 
 
 def get_audit(db: Path, run_id: str) -> list[dict]:

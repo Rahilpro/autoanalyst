@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -51,8 +52,25 @@ def cmd_review(args) -> int:
         print("run_id is required", file=sys.stderr)
         return 2
     decision = {"approve": "approved", "reject": "rejected"}[args.action]
-    store.decide(s.db_path, args.run_id, decision, args.reviewer or "", args.comment or "")
-    print(refresh_report(s, args.run_id))
+    try:
+        store.decide(s.db_path, args.run_id, decision, args.reviewer or "", args.comment or "")
+    except KeyError:
+        print(f"Run not found: {args.run_id}", file=sys.stderr)
+        return 2
+    except store.ReviewConflict as exc:
+        print(f"Review not recorded: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        print(f"Review not recorded: {exc}", file=sys.stderr)
+        return 2
+    except sqlite3.Error as exc:
+        print(f"Review could not be saved: {exc}", file=sys.stderr)
+        return 1
+    try:
+        print(refresh_report(s, args.run_id))
+    except OSError as exc:
+        print(f"Decision saved, but report refresh failed: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

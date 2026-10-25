@@ -1,0 +1,133 @@
+{
+  "title": "Offline claim verification cases",
+  "version": 1,
+  "labeling_note": "Labels were assigned from the explicit fact values and case descriptions before running the verifier. Numeric truth concerns value/sign only; attribution is evaluated separately under semantic_truth. Uncertain is an abstention, not a hallucination label.",
+  "cases": [
+    {
+      "id": "numeric_correct",
+      "category": "correct numerical claim",
+      "text": "revenue was 1,250.",
+      "facts": [{"id": "F001", "source": "S1", "description": "revenue", "value": 1250}],
+      "fact_ids": ["F001"],
+      "numeric_truth": "supported",
+      "semantic_truth": "supported"
+    },
+    {
+      "id": "numeric_fabricated",
+      "category": "fabricated numerical value",
+      "text": "revenue was 1,999.5.",
+      "facts": [{"id": "F001", "source": "S1", "description": "revenue", "value": 1250}],
+      "fact_ids": ["F001"],
+      "numeric_truth": "unsupported",
+      "semantic_truth": "contradicted"
+    },
+    {
+      "id": "yearlike_fabrication",
+      "category": "fabricated year-like numerical value",
+      "text": "There were 1,999 orders.",
+      "facts": [{"id": "F001", "source": "S1", "description": "Number of orders", "value": 1250}],
+      "fact_ids": ["F001"],
+      "numeric_truth": "unsupported",
+      "semantic_truth": "uncertain"
+    },
+    {
+      "id": "opposite_sign",
+      "category": "opposite-sign error",
+      "text": "growth was +15%.",
+      "facts": [{"id": "F001", "source": "S1", "description": "growth", "value": -0.15}],
+      "fact_ids": ["F001"],
+      "numeric_truth": "unsupported",
+      "semantic_truth": "contradicted"
+    },
+    {
+      "id": "wrong_entity",
+      "category": "incorrect entity attribution",
+      "text": "mean_revenue_by_region [East] was 200.",
+      "facts": [
+        {"id": "F001", "source": "S1", "description": "mean_revenue_by_region [East]", "value": 100, "metric": "mean_revenue_by_region", "entity": "East"},
+        {"id": "F002", "source": "S1", "description": "mean_revenue_by_region [West]", "value": 200, "metric": "mean_revenue_by_region", "entity": "West"}
+      ],
+      "fact_ids": ["F001"],
+      "numeric_truth": "supported",
+      "semantic_truth": "contradicted"
+    },
+    {
+      "id": "reversed_comparison",
+      "category": "reversed higher/lower comparison",
+      "text": "mean_revenue_by_region [East] is higher than mean_revenue_by_region [West].",
+      "facts": [
+        {"id": "F001", "source": "S1", "description": "mean_revenue_by_region [East]", "value": 100, "metric": "mean_revenue_by_region", "entity": "East"},
+        {"id": "F002", "source": "S1", "description": "mean_revenue_by_region [West]", "value": 200, "metric": "mean_revenue_by_region", "entity": "West"}
+      ],
+      "fact_ids": ["F001", "F002"],
+      "numeric_truth": "not_applicable",
+      "semantic_truth": "contradicted"
+    },
+    {
+      "id": "correct_comparison",
+      "category": "correct comparison",
+      "text": "mean_revenue_by_region [West] is higher than mean_revenue_by_region [East].",
+      "facts": [
+        {"id": "F001", "source": "S1", "description": "mean_revenue_by_region [East]", "value": 100, "metric": "mean_revenue_by_region", "entity": "East"},
+        {"id": "F002", "source": "S1", "description": "mean_revenue_by_region [West]", "value": 200, "metric": "mean_revenue_by_region", "entity": "West"}
+      ],
+      "fact_ids": ["F001", "F002"],
+      "numeric_truth": "not_applicable",
+      "semantic_truth": "supported"
+    },
+    {
+      "id": "invalid_citation",
+      "category": "invalid citation",
+      "text": "revenue was 1,250.",
+      "facts": [{"id": "F001", "source": "S1", "description": "revenue", "value": 1250}],
+      "fact_ids": ["F999"],
+      "numeric_truth": "supported",
+      "semantic_truth": "uncertain"
+    },
+    {
+      "id": "missing_citation",
+      "category": "missing citation",
+      "text": "revenue was 1,250.",
+      "facts": [{"id": "F001", "source": "S1", "description": "revenue", "value": 1250}],
+      "fact_ids": [],
+      "numeric_truth": "supported",
+      "semantic_truth": "uncertain"
+    },
+    {
+      "id": "ambiguous_fact_label",
+      "category": "ambiguous claim label",
+      "text": "mean_revenue_by_region [East] was 100.",
+      "facts": [
+        {"id": "F001", "source": "S1", "description": "mean_revenue_by_region [East]", "value": 100, "metric": "mean_revenue_by_region", "entity": "East"},
+        {"id": "F002", "source": "S2", "description": "mean_revenue_by_region [East]", "value": 100, "metric": "mean_revenue_by_region", "entity": "East"}
+      ],
+      "fact_ids": ["F001"],
+      "numeric_truth": "supported",
+      "semantic_truth": "uncertain"
+    },
+    {
+      "id": "ambiguous_paraphrase",
+      "category": "ambiguous paraphrase",
+      "text": "East did better than West.",
+      "facts": [
+        {"id": "F001", "source": "S1", "description": "mean_revenue_by_region [East]", "value": 100, "metric": "mean_revenue_by_region", "entity": "East"},
+        {"id": "F002", "source": "S1", "description": "mean_revenue_by_region [West]", "value": 200, "metric": "mean_revenue_by_region", "entity": "West"}
+      ],
+      "fact_ids": ["F001", "F002"],
+      "numeric_truth": "not_applicable",
+      "semantic_truth": "uncertain"
+    },
+    {
+      "id": "unsupported_causation",
+      "category": "unsupported causal statement",
+      "text": "Higher advertising spend caused revenue growth.",
+      "facts": [
+        {"id": "F001", "source": "S1", "description": "advertising spend", "value": 200},
+        {"id": "F002", "source": "S1", "description": "revenue", "value": 1250}
+      ],
+      "fact_ids": ["F001", "F002"],
+      "numeric_truth": "not_applicable",
+      "semantic_truth": "uncertain"
+    }
+  ]
+}

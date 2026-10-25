@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 import re
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(401, "invalid or missing API key")
 
     def valid_id(run_id: str) -> str:
-        if not RUN_ID.match(run_id):
+        if not RUN_ID.fullmatch(run_id):
             raise HTTPException(400, "malformed run id")
         if store.get_run(settings.db_path, run_id) is None:
             raise HTTPException(404, "run not found")
@@ -100,9 +101,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         valid_id(run_id)
         try:
             store.decide(settings.db_path, run_id, decision, body.reviewer, body.comment)
+        except store.ReviewConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        refresh_report(settings, run_id)
+        except sqlite3.Error as exc:
+            raise HTTPException(503, "review decision could not be saved") from exc
+        try:
+            refresh_report(settings, run_id)
+        except OSError as exc:
+            raise HTTPException(500, "decision was saved, but report refresh failed") from exc
         return {"run_id": run_id, "status": decision}
 
     @app.post("/reviews/{run_id}/approve", dependencies=[Depends(auth)])

@@ -17,7 +17,10 @@ def test_end_to_end_with_mock_creates_all_artifacts(sales_csv, settings):
     assert (settings.data_dir / "silver" / run["run_id"] / "clean.parquet").exists()
     assert store.get_run(settings.db_path, run["run_id"])["status"] == "completed"
     html = (gold / "report.html").read_text()
-    assert "Auto-approved" in html and "Appendix B" in html
+    assert "Completed without human review" in html and "Appendix B" in html
+    markdown = (gold / "report.md").read_text()
+    assert run["goal"] in markdown
+    assert "## Analysis steps" in markdown and "## Fact ledger" in markdown and "## Run metadata" in markdown
 
 
 def test_pii_never_reaches_the_llm(sales_csv, settings):

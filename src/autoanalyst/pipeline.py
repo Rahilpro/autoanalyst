@@ -173,5 +173,5 @@ def refresh_report(settings: Settings, run_id: str, run: dict | None = None) -> 
     gold = run_dir(settings, run_id)
     (gold / "run.json").write_text(json.dumps(run, indent=2, default=str))
     (gold / "report.html").write_text(render_html(run, review, gold))
-    (gold / "report.md").write_text(render_markdown(run, review))
+    (gold / "report.md").write_text(render_markdown(run, review, gold))
     return gold / "report.html"
