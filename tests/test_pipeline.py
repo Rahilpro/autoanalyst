@@ -102,6 +102,7 @@ def test_review_flow_updates_report_and_audit_trail(sales_csv, settings):
 
 def test_failed_narrative_repair_remains_flagged_and_respects_limit(settings):
     from dataclasses import replace
+
     from autoanalyst.facts import FactLedger
     from autoanalyst.narrator import narrate
 
@@ -313,6 +314,7 @@ def test_week2_invalid_repair_preserves_failure(settings, monkeypatch):
 
 def test_week2_disabled_repair_runs_once(settings, monkeypatch):
     from dataclasses import replace
+
     from autoanalyst.analysis import execute_steps
     from autoanalyst.facts import FactLedger
     from autoanalyst.sandbox import SandboxResult

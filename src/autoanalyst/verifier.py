@@ -227,7 +227,7 @@ def check_semantics(text: str, section: str, ledger: FactLedger,
                      for f in ledger.numeric() if f.source == "profile" and f.description == desc]
             if len(facts) == 2 and len({f.description for f in facts}) == 2:
                 correct = all(f.value == int(raw.replace(",", ""))
-                              for f, raw in zip(facts, dimensions.groups()))
+                              for f, raw in zip(facts, dimensions.groups(), strict=True))
                 status = "supported" if correct else "contradicted"
                 note = "Dataset dimensions checked against profile facts."
         if cited is not None and facts and any(f.id not in cited for f in facts):

@@ -44,6 +44,7 @@ def test_api_key_enforced_when_configured(settings, monkeypatch, sales_csv):
 
 def test_review_endpoints(client, settings, sales_csv):
     from dataclasses import replace
+
     from autoanalyst import store
     noisy = TestClient(create_app(replace(settings, provider="mock-noisy")))
     # no-repair path is not exposed via API, so create a pending run through the pipeline directly

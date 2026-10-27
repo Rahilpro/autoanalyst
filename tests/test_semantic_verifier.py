@@ -12,7 +12,7 @@ from conftest import ScriptedLLM
 
 def grouped_ledger(metric="mean_revenue_by_region", entities=("East", "West")):
     ledger = FactLedger()
-    _register_facts("S1", "Segments", {metric: dict(zip(entities, (100, 200)))}, ledger)
+    _register_facts("S1", "Segments", {metric: dict(zip(entities, (100, 200), strict=True))}, ledger)
     return ledger
 
 
