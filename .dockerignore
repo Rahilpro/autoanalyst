@@ -1,0 +1,33 @@
+# Local credentials and repository metadata
+.env
+.env.*
+.git/
+
+# Local Python environments and caches
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.autoanalyst_cache/
+
+# Datasets, generated runs, reports, and indexes
+data/
+data/home-credit-default-risk/
+data_lake/
+graphify-out/
+**/gold/
+**/bronze/
+**/silver/
+reports/
+*.db
+*.sqlite
+*.sqlite3
+
+# Development-only content not used by the runtime image
+tests/
+eval/
+docs/
