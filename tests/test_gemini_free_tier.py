@@ -306,7 +306,9 @@ def test_gemini_free_probe_makes_exactly_one_small_sanitized_request(monkeypatch
     assert seen["request"]["model"] == "gemini-3.8-flash"
     assert len(seen["request"]["contents"]) < 100
     assert seen["client"]["api_key"] == "test-secret"
+    assert seen["client"]["vertexai"] is False
     assert seen["client"]["http_options"].retry_options.attempts == 1
+    assert seen["client"]["http_options"].timeout == 20_000
     assert result["status"] == "success" and result["failure_kind"] is None
     assert result["returned_model"] == "gemini-3.8-flash"
     assert result["input_tokens"] == 7 and result["output_tokens"] == 3
@@ -314,13 +316,19 @@ def test_gemini_free_probe_makes_exactly_one_small_sanitized_request(monkeypatch
     assert "private response text" not in str(result)
 
 
-@pytest.mark.parametrize(("code", "message", "failure_kind"), [
-    (429, "RESOURCE_EXHAUSTED quota exceeded", "quota_exhausted"),
-    (403, "billing permission denied", "access_or_billing_denied"),
-    (404, "model not found", "unsupported_model"),
+@pytest.mark.parametrize(("code", "message", "error_type", "failure_kind"), [
+    (400, "bad request payload", "ProviderError", "invalid_request"),
+    (401, "unauthorized", "ProviderError", "authentication_or_permission"),
+    (403, "permission denied", "ProviderError", "authentication_or_permission"),
+    (404, "model not found", "ProviderError", "model_not_found"),
+    (429, "RESOURCE_EXHAUSTED quota exceeded", "ProviderError", "quota_or_rate_limit"),
+    (500, "internal error", "ProviderError", "provider_unavailable"),
+    (503, "temporarily unavailable", "ProviderError", "provider_unavailable"),
+    (None, "connection failed", "ConnectionError", "network_failure"),
+    (None, "request timed out", "TimeoutError", "request_timeout"),
 ])
 def test_gemini_free_probe_stops_after_one_sanitized_provider_failure(
-    monkeypatch, code, message, failure_kind,
+    monkeypatch, code, message, error_type, failure_kind,
 ):
     import types
 
@@ -328,13 +336,14 @@ def test_gemini_free_probe_stops_after_one_sanitized_provider_failure(
 
     seen = {"calls": 0}
 
-    class ProviderError(Exception):
-        status_code = code
+    error_class = type(error_type, (Exception,), {})
+    if code is not None:
+        error_class.status_code = code
 
     class Models:
         def generate_content(self, **_kwargs):
             seen["calls"] += 1
-            raise ProviderError(message)
+            raise error_class(message)
 
     monkeypatch.setattr(genai, "Client", lambda **_kwargs: types.SimpleNamespace(models=Models()))
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
@@ -345,6 +354,7 @@ def test_gemini_free_probe_stops_after_one_sanitized_provider_failure(
     assert seen["calls"] == 1
     assert result["status"] == "failed"
     assert result["failure_kind"] == failure_kind
+    assert result["http_status"] == code
     assert message not in str(result) and "test-secret" not in str(result)
 
 

@@ -41,6 +41,7 @@ PRICED_PROVIDERS = {"anthropic", "openai", "gemini"}
 KEY_ENV = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("OPENAI_API_KEY",),
            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY")}
 TIMEOUT_S = 120
+GEMINI_PROBE_TIMEOUT_S = 20
 
 
 class ConfigError(Exception):
@@ -638,8 +639,10 @@ def gemini_free_tier_connectivity_probe(
 
         client = genai.Client(
             api_key=keys[0],
+            vertexai=False,
             http_options=types.HttpOptions(
-                timeout=TIMEOUT_S * 1000, retry_options=types.HttpRetryOptions(attempts=1),
+                timeout=GEMINI_PROBE_TIMEOUT_S * 1000,
+                retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
         request_started = time.perf_counter()
@@ -664,31 +667,45 @@ def gemini_free_tier_connectivity_probe(
         if not getattr(response, "text", None):
             return {"status": "failed", "failure_kind": "empty_response", "returned_model": returned_model,
                     "input_tokens": input_tokens, "output_tokens": output_tokens,
-                    "latency_seconds": round(latency, 3)}
+                    "latency_seconds": round(latency, 3), "http_status": None}
         return {"status": "success", "failure_kind": None, "returned_model": returned_model,
                 "input_tokens": input_tokens, "output_tokens": output_tokens,
-                "latency_seconds": round(latency, 3)}
+                "latency_seconds": round(latency, 3), "http_status": None}
     except Exception as exc:
         message = str(exc).lower()
         status_code = next((getattr(exc, attr, None) for attr in ("status_code", "http_status", "code")
                             if isinstance(getattr(exc, attr, None), int)), None)
-        if status_code == 429 or any(word in message for word in
-                                     ("resource_exhausted", "quota exceeded", "quota_exceeded")):
-            failure_kind = "quota_exhausted"
-        elif status_code in (401, 403) or any(word in message for word in
-                                              ("permission denied", "billing", "project access")):
-            failure_kind = "access_or_billing_denied"
-        elif status_code == 404 or any(word in message for word in
-                                       ("unsupported model", "model not found", "unknown model")):
-            failure_kind = "unsupported_model"
+        if status_code is None:
+            response = getattr(exc, "response", None)
+            response_status = getattr(response, "status_code", None)
+            if isinstance(response_status, int):
+                status_code = response_status
+        error_name = type(exc).__name__.lower()
+        if status_code in (408, 504) or isinstance(exc, TimeoutError) or "timeout" in error_name:
+            failure_kind = "request_timeout"
+        elif (isinstance(exc, ConnectionError) or
+              any(word in error_name for word in ("connecterror", "connectionerror", "networkerror"))):
+            failure_kind = "network_failure"
+        elif status_code == 400:
+            failure_kind = "invalid_request"
+        elif status_code in (401, 403):
+            failure_kind = "authentication_or_permission"
+        elif status_code == 404:
+            failure_kind = "model_not_found"
+        elif status_code == 429 or any(word in message for word in
+                                       ("resource_exhausted", "quota exceeded", "quota_exceeded")):
+            failure_kind = "quota_or_rate_limit"
+        elif status_code in (500, 503):
+            failure_kind = "provider_unavailable"
         elif isinstance(exc, ImportError):
             failure_kind = "sdk_unavailable"
         else:
-            failure_kind = "request_failed"
+            failure_kind = "unexpected_error"
         latency = time.perf_counter() - request_started if request_started is not None else None
         return {"status": "failed", "failure_kind": failure_kind, "returned_model": None,
                 "input_tokens": None, "output_tokens": None,
-                "latency_seconds": round(latency, 3) if latency is not None else None}
+                "latency_seconds": round(latency, 3) if latency is not None else None,
+                "http_status": status_code}
 
 
 def _require_key(provider: str) -> None:
