@@ -115,36 +115,73 @@ def validate_gemini_free_tier_attestation(
     if (attestation.get("free_rate_usd_per_million_tokens") != {"input": 0.0, "output": 0.0} or
             attestation.get("paid_equivalent_rate_usd_per_million_tokens") != expected_paid):
         raise ConfigError("Gemini free/paid-equivalent pricing snapshot differs from verified local rates")
-    quota = attestation.get("quota")
-    if not isinstance(quota, dict):
-        raise ConfigError("Gemini model quota evidence is missing")
-    quota_keys = ("remaining_requests_today", "remaining_input_tokens_today", "requests_per_minute",
-                  "input_tokens_per_minute")
-    if any(isinstance(quota.get(key), bool) or not isinstance(quota.get(key), int) for key in quota_keys):
-        raise ConfigError("Gemini quota evidence values must be integer counts")
+    limits = attestation.get("quota_limits")
+    if not isinstance(limits, dict):
+        raise ConfigError("Gemini configured quota limits are missing")
+    limit_keys = ("requests_per_minute", "input_tokens_per_minute", "requests_per_day")
+    if any(isinstance(limits.get(key), bool) or not isinstance(limits.get(key), int) for key in limit_keys):
+        raise ConfigError("Gemini configured quota limits must be integer counts")
     try:
-        requests_today = int(quota["remaining_requests_today"])
-        input_today = int(quota["remaining_input_tokens_today"])
-        requests_per_minute = int(quota["requests_per_minute"])
-        input_per_minute = int(quota["input_tokens_per_minute"])
+        requests_per_minute = int(limits["requests_per_minute"])
+        input_per_minute = int(limits["input_tokens_per_minute"])
+        requests_per_day = int(limits["requests_per_day"])
     except (KeyError, TypeError, ValueError):
-        raise ConfigError("Gemini quota evidence must include remaining daily requests/tokens and per-minute limits") from None
-    if min(requests_today, input_today, requests_per_minute, input_per_minute) <= 0:
-        raise ConfigError("Gemini model quota is zero or unknown; refusing free-tier execution")
-    if requests_today < max_api_attempts or input_today < max_api_attempts * input_token_floor:
-        raise ConfigError("confirmed remaining Gemini quota is insufficient for configured request/token limits")
-    if input_per_minute < input_token_floor:
-        raise ConfigError("confirmed Gemini input-token-per-minute quota is below the conservative request floor")
+        raise ConfigError("Gemini configured quota limits are incomplete") from None
+    if min(requests_per_minute, input_per_minute, requests_per_day) <= 0:
+        raise ConfigError("Gemini configured quota limit is zero or unknown; refusing free-tier execution")
+    if max_api_attempts > requests_per_day or max_api_attempts > requests_per_minute:
+        raise ConfigError("local request-attempt cap exceeds configured daily or per-minute request limit")
+    if max_api_attempts * input_token_floor > input_per_minute:
+        raise ConfigError("local input-token budget exceeds configured input TPM limit")
+
+    usage = attestation.get("observed_usage")
+    if not isinstance(usage, dict):
+        raise ConfigError("Gemini observed usage must be recorded separately from configured limits")
+    if usage.get("status") == "unavailable":
+        if any(usage.get(key) is not None for key in
+               ("requests_today", "input_tokens_current_minute", "observed_at_utc")):
+            raise ConfigError("unavailable Gemini usage must use null values, not inferred counts or timestamps")
+        raise ConfigError("Gemini usage telemetry unavailable; remaining quota cannot be established, refusing execution")
+    if usage.get("status") != "available":
+        raise ConfigError("Gemini observed usage status must be available or unavailable")
+    usage_keys = ("requests_today", "input_tokens_current_minute")
+    if any(isinstance(usage.get(key), bool) or not isinstance(usage.get(key), int) for key in usage_keys):
+        raise ConfigError("available Gemini usage must contain integer observed counts")
+    try:
+        requests_today_used = int(usage["requests_today"])
+        input_tokens_minute_used = int(usage["input_tokens_current_minute"])
+        usage_checked = datetime.fromisoformat(usage["observed_at_utc"].replace("Z", "+00:00"))
+        if usage_checked.tzinfo is None:
+            raise ValueError
+        usage_checked = usage_checked.astimezone(timezone.utc)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ConfigError("available Gemini usage needs counts and a timezone-aware observation timestamp") from None
+    usage_age = now - usage_checked
+    if usage_age < -timedelta(minutes=5) or usage_age > timedelta(minutes=1):
+        raise ConfigError("Gemini quota usage observation is stale or future-dated; recheck current usage")
+    if min(requests_today_used, input_tokens_minute_used) < 0:
+        raise ConfigError("Gemini observed usage counts cannot be negative")
+    remaining_requests = requests_per_day - requests_today_used
+    remaining_input_per_minute = input_per_minute - input_tokens_minute_used
+    if remaining_requests < max_api_attempts:
+        raise ConfigError("confirmed remaining daily request quota is insufficient for configured attempt cap")
+    if remaining_input_per_minute < max_api_attempts * input_token_floor:
+        raise ConfigError("confirmed remaining input TPM is insufficient for configured attempt cap")
     return {
         "provider": "gemini", "model_id": model, "usage_tier": "free",
         "project_billing_enabled": False, "checked_at_utc": checked.isoformat(),
         "pricing_verified_at": pricing_date.isoformat(),
         "free_rate_usd_per_million_tokens": {"input": 0.0, "output": 0.0},
         "paid_equivalent_rate_usd_per_million_tokens": expected_paid,
-        "quota": {"remaining_requests_today": requests_today,
-                  "remaining_input_tokens_today": input_today,
-                  "requests_per_minute": requests_per_minute,
-                  "input_tokens_per_minute": input_per_minute},
+        "quota_limits": {"requests_per_minute": requests_per_minute,
+                         "input_tokens_per_minute": input_per_minute,
+                         "requests_per_day": requests_per_day},
+        "observed_usage": {"status": "available", "requests_today": requests_today_used,
+                           "input_tokens_current_minute": input_tokens_minute_used,
+                           "observed_at_utc": usage_checked.isoformat()},
+        "remaining_quota": {"requests_today": remaining_requests,
+                            "input_tokens_current_minute": remaining_input_per_minute},
+        "local_input_token_budget": max_api_attempts * input_token_floor,
         "evidence_source": attestation["evidence_source"].strip(),
     }
 
@@ -380,8 +417,8 @@ class BaseLLM:
                 input_token_floor=self.settings.experiment_input_token_floor,
             )
             if (self.settings.experiment_max_input_tokens !=
-                    self.free_tier_attestation["quota"]["remaining_input_tokens_today"]):
-                raise ConfigError("configured Gemini input-token cap does not match the attested remaining quota")
+                    self.free_tier_attestation["local_input_token_budget"]):
+                raise ConfigError("configured Gemini input-token cap does not match the conservative local budget")
         elif self.settings.billing_mode != "standard":
             raise ConfigError(f"unknown billing mode '{self.settings.billing_mode}'")
         budget_values = (self.settings.experiment_budget_path, self.settings.experiment_budget_usd,

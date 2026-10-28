@@ -622,7 +622,7 @@ def main(argv=None) -> int:
         base = replace(
             base, billing_mode="gemini_free",
             gemini_free_tier_attestation=Path(args.gemini_free_tier_attestation),
-            experiment_max_input_tokens=free_attestation["quota"]["remaining_input_tokens_today"],
+            experiment_max_input_tokens=args.max_api_attempts * base.experiment_input_token_floor,
         )
     if real_providers and git_is_dirty():
         raise SystemExit("real-model evaluation requires a clean Git worktree for a reproducible revision")
