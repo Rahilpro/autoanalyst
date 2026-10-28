@@ -91,7 +91,7 @@ def autoanalyst_inbox():
             raise FileNotFoundError(f"Input and expected processed copy are both unavailable: {source}")
         return {"run_id": run["run_id"], "status": run["status"], "score": run["verification"]["score"]}
 
-    @task(trigger_rule="all_done")
+    @task
     def summarise(results: list[dict]) -> None:
         from autoanalyst import store
 

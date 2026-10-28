@@ -67,8 +67,10 @@ def test_dag_schedule_and_task_concurrency_are_configured(monkeypatch):
     assert dag.autoanalyst_inbox.dag_options["schedule"] == "@hourly"
     assert dag.autoanalyst_inbox.dag_options["catchup"] is False
     assert dag.autoanalyst_inbox.dag_options["max_active_runs"] == 1
+    assert dag.autoanalyst_inbox.dag_options["default_args"]["retries"] == 1
     assert tasks["analyse"].options["max_active_tis_per_dag"] == 2
     assert tasks["analyse"].options["execution_timeout"].total_seconds() == 1800
+    assert tasks["summarise"].options.get("trigger_rule", "all_success") == "all_success"
 
 
 def test_discover_sorts_only_supported_top_level_inputs(monkeypatch, tmp_path):
