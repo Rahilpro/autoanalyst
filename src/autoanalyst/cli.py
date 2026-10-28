@@ -9,8 +9,14 @@ import sys
 from pathlib import Path
 
 from . import store
-from .config import Settings
-from .llm import BudgetExceededError, ConfigError, complete_json, make_llm
+from .config import Settings, load_dotenv
+from .llm import (
+    BudgetExceededError,
+    ConfigError,
+    complete_json,
+    gemini_free_tier_connectivity_probe,
+    make_llm,
+)
 from .pipeline import DEFAULT_GOAL, refresh_report, run_pipeline
 
 
@@ -86,6 +92,16 @@ def cmd_check(args) -> int:
     return 0
 
 
+def cmd_gemini_free_probe(args) -> int:
+    load_dotenv()
+    result = gemini_free_tier_connectivity_probe(
+        confirm_project_free_tier=args.confirm_free_tier_project,
+        confirm_key_association=args.confirm_key_project_association,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result["status"] == "success" else 1
+
+
 def cmd_serve(args) -> int:
     import uvicorn
 
@@ -122,6 +138,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--provider", required=True)
     p.add_argument("--model")
     p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser(
+        "gemini-free-probe", help="one no-retry Gemini 3.8 Flash request after Free Tier project confirmation"
+    )
+    p.add_argument("--confirm-free-tier-project", action="store_true",
+                   help="confirm this project has billing disabled and is on Gemini Free Tier")
+    p.add_argument("--confirm-key-project-association", action="store_true",
+                   help="confirm the active Gemini API key belongs to that non-billing project")
+    p.set_defaults(fn=cmd_gemini_free_probe)
 
     p = sub.add_parser("serve", help="start the REST API")
     p.add_argument("--host", default="127.0.0.1")

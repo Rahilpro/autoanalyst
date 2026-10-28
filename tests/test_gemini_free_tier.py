@@ -10,6 +10,7 @@ from autoanalyst.llm import (
     ConfigError,
     LLMResponse,
     estimate_cost,
+    gemini_free_tier_connectivity_probe,
     validate_gemini_free_tier_attestation,
 )
 
@@ -273,3 +274,124 @@ def test_input_tpm_limit_is_not_mistaken_for_daily_token_quota(tmp_path):
         validate_gemini_free_tier_attestation(
             proof, model="gemini-3.8-flash", max_api_attempts=1, input_token_floor=20_000,
         )
+
+
+def test_gemini_free_probe_makes_exactly_one_small_sanitized_request(monkeypatch):
+    import types
+
+    from google import genai
+
+    seen = {"calls": 0}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            seen["calls"] += 1
+            seen.update(request=kwargs)
+            usage = types.SimpleNamespace(prompt_token_count=7, candidates_token_count=2,
+                                          thoughts_token_count=1)
+            return types.SimpleNamespace(text="private response text", usage_metadata=usage,
+                                         model_version="gemini-3.8-flash")
+
+    def fake_client(**kwargs):
+        seen["client"] = kwargs
+        return types.SimpleNamespace(models=Models())
+
+    monkeypatch.setattr(genai, "Client", fake_client)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    result = gemini_free_tier_connectivity_probe(
+        confirm_project_free_tier=True, confirm_key_association=True,
+    )
+    assert seen["calls"] == 1
+    assert seen["request"]["model"] == "gemini-3.8-flash"
+    assert len(seen["request"]["contents"]) < 100
+    assert seen["client"]["api_key"] == "test-secret"
+    assert seen["client"]["http_options"].retry_options.attempts == 1
+    assert result["status"] == "success" and result["failure_kind"] is None
+    assert result["returned_model"] == "gemini-3.8-flash"
+    assert result["input_tokens"] == 7 and result["output_tokens"] == 3
+    assert isinstance(result["latency_seconds"], float) and result["latency_seconds"] >= 0
+    assert "private response text" not in str(result)
+
+
+@pytest.mark.parametrize(("code", "message", "failure_kind"), [
+    (429, "RESOURCE_EXHAUSTED quota exceeded", "quota_exhausted"),
+    (403, "billing permission denied", "access_or_billing_denied"),
+    (404, "model not found", "unsupported_model"),
+])
+def test_gemini_free_probe_stops_after_one_sanitized_provider_failure(
+    monkeypatch, code, message, failure_kind,
+):
+    import types
+
+    from google import genai
+
+    seen = {"calls": 0}
+
+    class ProviderError(Exception):
+        status_code = code
+
+    class Models:
+        def generate_content(self, **_kwargs):
+            seen["calls"] += 1
+            raise ProviderError(message)
+
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: types.SimpleNamespace(models=Models()))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    result = gemini_free_tier_connectivity_probe(
+        confirm_project_free_tier=True, confirm_key_association=True,
+    )
+    assert seen["calls"] == 1
+    assert result["status"] == "failed"
+    assert result["failure_kind"] == failure_kind
+    assert message not in str(result) and "test-secret" not in str(result)
+
+
+def test_gemini_free_probe_requires_both_operator_confirmations_without_request(monkeypatch):
+    from google import genai
+
+    seen = {"calls": 0}
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: seen.update(client_created=True))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    with pytest.raises(ConfigError, match="confirm the non-billing Free Tier project"):
+        gemini_free_tier_connectivity_probe(
+            confirm_project_free_tier=False, confirm_key_association=True,
+        )
+    assert seen["calls"] == 0 and "client_created" not in seen
+
+
+def test_gemini_free_probe_rejects_ambiguous_keys_without_request(monkeypatch):
+    from google import genai
+
+    seen = {"client_created": False}
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: seen.update(client_created=True))
+    monkeypatch.setenv("GEMINI_API_KEY", "first-secret")
+    monkeypatch.setenv("GOOGLE_API_KEY", "different-secret")
+    with pytest.raises(ConfigError, match="ambiguous project selection"):
+        gemini_free_tier_connectivity_probe(
+            confirm_project_free_tier=True, confirm_key_association=True,
+        )
+    assert seen["client_created"] is False
+
+
+def test_gemini_free_probe_cli_requires_and_echoes_only_sanitized_result(monkeypatch, capsys):
+    from autoanalyst.cli import main
+
+    seen = {}
+
+    def fake_probe(**kwargs):
+        if not (kwargs["confirm_project_free_tier"] and kwargs["confirm_key_association"]):
+            raise ConfigError("confirm the non-billing Free Tier project and API key association")
+        seen.update(kwargs)
+        return {"status": "failed", "failure_kind": "quota_exhausted", "returned_model": None,
+                "input_tokens": None, "output_tokens": None, "latency_seconds": 0.01}
+
+    monkeypatch.setattr("autoanalyst.cli.gemini_free_tier_connectivity_probe", fake_probe)
+    assert main(["gemini-free-probe"]) == 1
+    assert "confirm the non-billing Free Tier project" in capsys.readouterr().err
+    assert seen == {}
+    assert main(["gemini-free-probe", "--confirm-free-tier-project",
+                 "--confirm-key-project-association"]) == 1
+    assert seen == {"confirm_project_free_tier": True, "confirm_key_association": True}
+    assert "quota_exhausted" in capsys.readouterr().out

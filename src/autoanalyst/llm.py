@@ -618,6 +618,79 @@ class GeminiLLM(BaseLLM):
         return LLMResponse(text, getattr(um, "prompt_token_count", 0) or 0, tokens_out)
 
 
+def gemini_free_tier_connectivity_probe(
+    *, confirm_project_free_tier: bool, confirm_key_association: bool,
+) -> dict:
+    """Make one tiny, no-retry Gemini request after explicit operator Free Tier confirmation."""
+    if not (confirm_project_free_tier and confirm_key_association):
+        raise ConfigError(
+            "confirm the non-billing Free Tier project and that the active API key belongs to that project"
+        )
+    _require_key("gemini")
+    keys = [os.environ[name] for name in KEY_ENV["gemini"] if os.environ.get(name)]
+    if len(set(keys)) > 1:
+        raise ConfigError("multiple different Gemini API keys are configured; refusing ambiguous project selection")
+
+    request_started = None
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(
+            api_key=keys[0],
+            http_options=types.HttpOptions(
+                timeout=TIMEOUT_S * 1000, retry_options=types.HttpRetryOptions(attempts=1),
+            ),
+        )
+        request_started = time.perf_counter()
+        response = client.models.generate_content(
+            model="gemini-3.8-flash",
+            contents="Reply with the single word READY.",
+            config=types.GenerateContentConfig(
+                temperature=0.0, max_output_tokens=16,
+            ),
+        )
+        latency = time.perf_counter() - request_started
+        usage = getattr(response, "usage_metadata", None)
+        input_tokens = getattr(usage, "prompt_token_count", None) if usage else None
+        output_tokens = None
+        if usage is not None:
+            candidate_tokens = getattr(usage, "candidates_token_count", None)
+            thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
+            if candidate_tokens is not None:
+                output_tokens = candidate_tokens + thinking_tokens
+        returned_model = (getattr(response, "model_version", None) or
+                          getattr(response, "model", None))
+        if not getattr(response, "text", None):
+            return {"status": "failed", "failure_kind": "empty_response", "returned_model": returned_model,
+                    "input_tokens": input_tokens, "output_tokens": output_tokens,
+                    "latency_seconds": round(latency, 3)}
+        return {"status": "success", "failure_kind": None, "returned_model": returned_model,
+                "input_tokens": input_tokens, "output_tokens": output_tokens,
+                "latency_seconds": round(latency, 3)}
+    except Exception as exc:
+        message = str(exc).lower()
+        status_code = next((getattr(exc, attr, None) for attr in ("status_code", "http_status", "code")
+                            if isinstance(getattr(exc, attr, None), int)), None)
+        if status_code == 429 or any(word in message for word in
+                                     ("resource_exhausted", "quota exceeded", "quota_exceeded")):
+            failure_kind = "quota_exhausted"
+        elif status_code in (401, 403) or any(word in message for word in
+                                              ("permission denied", "billing", "project access")):
+            failure_kind = "access_or_billing_denied"
+        elif status_code == 404 or any(word in message for word in
+                                       ("unsupported model", "model not found", "unknown model")):
+            failure_kind = "unsupported_model"
+        elif isinstance(exc, ImportError):
+            failure_kind = "sdk_unavailable"
+        else:
+            failure_kind = "request_failed"
+        latency = time.perf_counter() - request_started if request_started is not None else None
+        return {"status": "failed", "failure_kind": failure_kind, "returned_model": None,
+                "input_tokens": None, "output_tokens": None,
+                "latency_seconds": round(latency, 3) if latency is not None else None}
+
+
 def _require_key(provider: str) -> None:
     names = KEY_ENV[provider]
     if not any(os.environ.get(n) for n in names):
