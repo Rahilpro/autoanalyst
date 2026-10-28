@@ -84,6 +84,52 @@ def test_invalid_input_fails_cleanly_and_is_recorded(tmp_path, settings):
     assert store.list_runs(settings.db_path)[0]["status"] == "failed"
 
 
+def test_report_failure_marks_manifest_failed_without_leaking_exception(sales_csv, settings, monkeypatch, caplog):
+    rid = "report-failure-test"
+    llm = ScriptedLLM({"plan": {"steps": []},
+                       "narrate": {"summary": "Overview.", "findings": [{"text": "Overview.", "fact_ids": []}]}})
+
+    def fail_report(*args, **kwargs):
+        raise OSError("sensitive-marker")
+
+    monkeypatch.setattr("autoanalyst.pipeline.refresh_report", fail_report)
+    with pytest.raises(OSError, match="sensitive-marker"):
+        run_pipeline(sales_csv, settings, llm=llm, run_id=rid)
+
+    saved = load_run(settings, rid)
+    assert saved["status"] == "failed"
+    assert saved["failure"]["error_type"] == "OSError"
+    assert saved["failure"]["stage"] == "finalize"
+    assert saved["failure"]["failed_at"] > 0
+    assert "narrate_verify" in saved["failure"]["stage_timings"]
+    record = store.get_run(settings.db_path, rid)
+    assert record["status"] == "failed"
+    assert record["tokens_in"] == llm.totals()["input_tokens"]
+    assert record["tokens_out"] == llm.totals()["output_tokens"]
+    assert record["latency_s"] > 0
+    assert "sensitive-marker" not in record["meta_json"]
+    assert "OSError" in record["meta_json"]
+    assert "sensitive-marker" not in caplog.text
+    audit = store.get_audit(settings.db_path, rid)
+    assert [row["action"] for row in audit] == ["run_started", "run_failed"]
+    assert "sensitive-marker" not in audit[-1]["detail"]
+
+
+def test_completed_run_id_cannot_be_reused(sales_csv, settings):
+    rid = "stable-run-id"
+    replies = {"plan": {"steps": []},
+               "narrate": {"summary": "Overview.", "findings": [{"text": "Overview.", "fact_ids": []}]}}
+    run_pipeline(sales_csv, settings, llm=ScriptedLLM(replies), run_id=rid)
+    manifest = (run_dir(settings, rid) / "run.json").read_text()
+    audit_count = len(store.get_audit(settings.db_path, rid))
+
+    with pytest.raises(ValueError, match="already exists"):
+        run_pipeline(sales_csv, settings, llm=ScriptedLLM(replies), run_id=rid)
+
+    assert (run_dir(settings, rid) / "run.json").read_text() == manifest
+    assert len(store.get_audit(settings.db_path, rid)) == audit_count
+
+
 def test_review_flow_updates_report_and_audit_trail(sales_csv, settings):
     from dataclasses import replace
     run = run_pipeline(sales_csv, replace(settings, provider="mock-noisy"), repair=False)

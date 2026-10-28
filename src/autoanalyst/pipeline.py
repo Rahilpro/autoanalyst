@@ -59,22 +59,36 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
                  llm: BaseLLM | None = None, repair: bool = True, run_id: str | None = None) -> dict:
     settings = settings or Settings.from_env()
     input_path = Path(input_path)
-    llm = llm or make_llm(settings)
     run_id = run_id or time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    previous = store.get_run(settings.db_path, run_id)
+    previous_manifest = load_run(settings, run_id)
+    if ((previous and previous["status"] != "failed") or
+            (previous_manifest and previous_manifest.get("status") != "failed")):
+        raise ValueError(f"Run id '{run_id}' already exists")
     timings: dict[str, float] = {}
+    current_stage = "initialize"
     db = settings.db_path
     store.add_audit(db, run_id, "system", "run_started", input_path.name)
     t_start = time.perf_counter()
+
+    @contextmanager
+    def tracked_stage(name: str):
+        nonlocal current_stage
+        current_stage = name
+        with _stage(timings, name):
+            yield
+
     try:
-        with _stage(timings, "ingest"):
+        llm = llm or make_llm(settings)
+        with tracked_stage("ingest"):
             bronze = settings.data_dir / "bronze" / run_id
             bronze.mkdir(parents=True, exist_ok=True)
             shutil.copy(input_path, bronze / input_path.name)
             raw = read_table(bronze / input_path.name)
-        with _stage(timings, "validate"):
+        with tracked_stage("validate"):
             issues = validate(raw)
             raise_on_errors(issues)
-        with _stage(timings, "clean"):
+        with tracked_stage("clean"):
             clean, cleaning_log = clean_dataframe(raw)
             issues += [Issue("warning", "cleaning", m[len("WARNING: "):]) for m in cleaning_log if m.startswith("WARNING: ")]
             issues += validate_clean(clean)
@@ -82,17 +96,17 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
             silver.mkdir(parents=True, exist_ok=True)
             silver_path = silver / "clean.parquet"
             clean.to_parquet(silver_path, index=False)
-        with _stage(timings, "profile"):
+        with tracked_stage("profile"):
             prof = profile(clean, dropped_duplicates=len(raw) - len(clean))
             ledger = FactLedger()
             profile_facts(prof, ledger)
             view = prompt_profile(prof)
             issue_dicts = [asdict(i) for i in issues]
-        with _stage(timings, "plan"):
+        with tracked_stage("plan"):
             steps = plan_steps(llm, view, issue_dicts, goal, settings)
-        with _stage(timings, "execute"):
+        with tracked_stage("execute"):
             outcomes = execute_steps(steps, silver_path, ledger, llm, view, settings)
-        with _stage(timings, "narrate_verify"):
+        with tracked_stage("narrate_verify"):
             result = narrate(llm, ledger, issue_dicts, goal, settings, repair=repair)
         verification, raw_verification = result["verification"], result["raw_verification"]
 
@@ -136,6 +150,7 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
             "stage_timings": timings,
         }
         run["stage_timings"]["total"] = round(time.perf_counter() - t_start, 3)
+        current_stage = "finalize"
         (gold / "run.json").write_text(json.dumps(run, indent=2, default=str))
         refresh_report(settings, run_id, run=run)
         store.save_run(db, {
@@ -150,11 +165,34 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
             cost_usd=usage["cost_usd"], total_s=run["stage_timings"]["total"])
         return run
     except Exception as exc:
-        store.save_run(db, {"run_id": run_id, "created_at": time.time(), "dataset": input_path.name,
-                            "provider": settings.provider, "model": settings.resolved_model, "status": "failed",
-                            "needs_review": 0, "meta": {"error": str(exc)}})
-        store.add_audit(db, run_id, "system", "run_failed", str(exc)[:500])
-        log(logger, "run_failed", run_id=run_id, error=str(exc)[:300])
+        failed_at = time.time()
+        failure = {"error_type": type(exc).__name__, "failed_at": failed_at, "stage": current_stage}
+        if timings:
+            failure["stage_timings"] = timings
+        if llm is not None:
+            failure["usage"] = llm.totals()
+        log(logger, "run_failed", run_id=run_id, error_type=type(exc).__name__, stage=current_stage)
+        manifest_path = run_dir(settings, run_id) / "run.json"
+        if manifest_path.exists():
+            try:
+                failed_run = json.loads(manifest_path.read_text())
+                failed_run.update(status="failed", needs_review=False, failure=failure)
+                manifest_path.write_text(json.dumps(failed_run, indent=2, default=str))
+            except Exception as manifest_exc:
+                log(logger, "run_failure_manifest_update_failed", run_id=run_id,
+                    error_type=type(manifest_exc).__name__)
+        try:
+            usage = failure.get("usage", {})
+            store.save_run(db, {"run_id": run_id, "created_at": time.time(), "dataset": input_path.name,
+                                "provider": settings.provider, "model": settings.resolved_model, "status": "failed",
+                                "needs_review": 0, "cost_usd": usage.get("cost_usd"),
+                                "tokens_in": usage.get("input_tokens"), "tokens_out": usage.get("output_tokens"),
+                                "latency_s": sum(timings.values()), "meta": {"failure": failure}})
+            store.add_audit(db, run_id, "system", "run_failed",
+                            f"error_type={type(exc).__name__}; stage={current_stage}")
+        except Exception as persist_exc:
+            log(logger, "run_failure_persistence_failed", run_id=run_id,
+                error_type=type(persist_exc).__name__)
         raise
 
 
