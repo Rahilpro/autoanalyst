@@ -13,6 +13,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import Settings
@@ -34,6 +35,8 @@ PRICES: dict[str, tuple[float, float]] = {
     "gemini-3.5-flash": (1.50, 9.0),
 }
 FREE_MODELS = {"mock-analyst-1", "mock-noisy-1"}
+GEMINI_FREE_TIER_MODELS = {"gemini-3.8-flash"}
+GEMINI_FREE_TIER_PRICES = {"gemini-3.8-flash": (0.0, 0.0)}
 PRICED_PROVIDERS = {"anthropic", "openai", "gemini"}
 KEY_ENV = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("OPENAI_API_KEY",),
            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY")}
@@ -61,6 +64,8 @@ class LLMResponse:
     latency_s: float = 0.0
     model: str = ""
     cached: bool = False
+    paid_tier_equivalent_cost_usd: float | None = None
+    billable_cost_usd: float | None = None
 
 
 def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
@@ -73,16 +78,90 @@ def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
     return (tokens_in * pin + tokens_out * pout) / 1_000_000
 
 
+def validate_gemini_free_tier_attestation(
+    path: str | Path, *, model: str, max_api_attempts: int, input_token_floor: int,
+    now: datetime | None = None,
+) -> dict:
+    """Validate operator-checked AI Studio tier/quota evidence; never contacts Google."""
+    try:
+        attestation = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"Gemini free-tier attestation is unavailable or invalid: {type(exc).__name__}") from None
+    if model not in GEMINI_FREE_TIER_PRICES:
+        raise ConfigError(f"model '{model}' has no verified free-tier pricing; refusing free-tier mode")
+    if (attestation.get("schema_version") != 1 or attestation.get("provider") != "gemini" or
+            attestation.get("model_id") != model or attestation.get("usage_tier") != "free" or
+            attestation.get("project_billing_enabled") is not False or
+            attestation.get("model_available_in_free_tier") is not True or
+            attestation.get("model_quota_confirmed") is not True or
+            attestation.get("operator_confirmed") is not True or
+            not isinstance(attestation.get("evidence_source"), str) or not attestation["evidence_source"].strip()):
+        raise ConfigError("Gemini free-tier attestation must confirm this model, free project tier, disabled billing, and quota")
+    try:
+        checked = datetime.fromisoformat(attestation["checked_at_utc"].replace("Z", "+00:00"))
+        pricing_date = date.fromisoformat(attestation["pricing_verified_at"])
+        if checked.tzinfo is None:
+            raise ValueError
+        checked = checked.astimezone(timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        raise ConfigError("Gemini free-tier attestation needs UTC check and pricing dates") from None
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    age = now - checked
+    if age < -timedelta(minutes=5) or age > timedelta(hours=24):
+        raise ConfigError("Gemini free-tier attestation is stale or future-dated; recheck within 24 hours")
+    if pricing_date != now.date():
+        raise ConfigError("Gemini free-tier pricing snapshot is not current for today")
+    expected_paid = {"input": PRICES[model][0], "output": PRICES[model][1]}
+    if (attestation.get("free_rate_usd_per_million_tokens") != {"input": 0.0, "output": 0.0} or
+            attestation.get("paid_equivalent_rate_usd_per_million_tokens") != expected_paid):
+        raise ConfigError("Gemini free/paid-equivalent pricing snapshot differs from verified local rates")
+    quota = attestation.get("quota")
+    if not isinstance(quota, dict):
+        raise ConfigError("Gemini model quota evidence is missing")
+    quota_keys = ("remaining_requests_today", "remaining_input_tokens_today", "requests_per_minute",
+                  "input_tokens_per_minute")
+    if any(isinstance(quota.get(key), bool) or not isinstance(quota.get(key), int) for key in quota_keys):
+        raise ConfigError("Gemini quota evidence values must be integer counts")
+    try:
+        requests_today = int(quota["remaining_requests_today"])
+        input_today = int(quota["remaining_input_tokens_today"])
+        requests_per_minute = int(quota["requests_per_minute"])
+        input_per_minute = int(quota["input_tokens_per_minute"])
+    except (KeyError, TypeError, ValueError):
+        raise ConfigError("Gemini quota evidence must include remaining daily requests/tokens and per-minute limits") from None
+    if min(requests_today, input_today, requests_per_minute, input_per_minute) <= 0:
+        raise ConfigError("Gemini model quota is zero or unknown; refusing free-tier execution")
+    if requests_today < max_api_attempts or input_today < max_api_attempts * input_token_floor:
+        raise ConfigError("confirmed remaining Gemini quota is insufficient for configured request/token limits")
+    if input_per_minute < input_token_floor:
+        raise ConfigError("confirmed Gemini input-token-per-minute quota is below the conservative request floor")
+    return {
+        "provider": "gemini", "model_id": model, "usage_tier": "free",
+        "project_billing_enabled": False, "checked_at_utc": checked.isoformat(),
+        "pricing_verified_at": pricing_date.isoformat(),
+        "free_rate_usd_per_million_tokens": {"input": 0.0, "output": 0.0},
+        "paid_equivalent_rate_usd_per_million_tokens": expected_paid,
+        "quota": {"remaining_requests_today": requests_today,
+                  "remaining_input_tokens_today": input_today,
+                  "requests_per_minute": requests_per_minute,
+                  "input_tokens_per_minute": input_per_minute},
+        "evidence_source": attestation["evidence_source"].strip(),
+    }
+
+
 class ExperimentBudget:
     """Persistent serializable estimate ledger. Failed or interrupted calls retain their reservation."""
 
-    def __init__(self, path: str | Path, *, budget_usd: float, max_api_attempts: int):
-        if not math.isfinite(float(budget_usd)) or budget_usd <= 0 or max_api_attempts <= 0:
+    def __init__(self, path: str | Path, *, budget_usd: float, max_api_attempts: int,
+                 max_input_tokens: int | None = None):
+        if (not math.isfinite(float(budget_usd)) or budget_usd <= 0 or max_api_attempts <= 0 or
+                (max_input_tokens is not None and max_input_tokens <= 0)):
             raise ValueError("experiment budget must be finite and positive; API attempt limit must be positive")
         self.path = Path(path)
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self.budget_usd = float(budget_usd)
         self.max_api_attempts = int(max_api_attempts)
+        self.max_input_tokens = int(max_input_tokens) if max_input_tokens is not None else None
         with self._locked():
             state = self._read_state()
             if state is None:
@@ -92,7 +171,8 @@ class ExperimentBudget:
 
     def _empty_state(self) -> dict:
         return {"schema_version": 1, "budget_usd": self.budget_usd,
-                "max_api_attempts": self.max_api_attempts, "attempts": []}
+                "max_api_attempts": self.max_api_attempts, "max_input_tokens": self.max_input_tokens,
+                "attempts": []}
 
     @contextmanager
     def _locked(self):
@@ -117,6 +197,7 @@ class ExperimentBudget:
         if (state.get("schema_version") != 1 or
                 state.get("budget_usd") != self.budget_usd or
                 state.get("max_api_attempts") != self.max_api_attempts or
+                state.get("max_input_tokens") != self.max_input_tokens or
                 not isinstance(state.get("attempts"), list)):
             raise ValueError("saved experiment budget settings do not match; refusing to reset budget state")
 
@@ -136,8 +217,11 @@ class ExperimentBudget:
             state = self._read_state()
             self._validate_state(state)
             spent = sum(float(item["estimated_cost_usd"]) for item in state["attempts"])
+            input_reserved = sum(int(item["input_token_bound"]) for item in state["attempts"])
             if len(state["attempts"]) >= self.max_api_attempts:
                 raise BudgetExceededError("experiment API attempt limit reached")
+            if self.max_input_tokens is not None and input_reserved + input_token_bound > self.max_input_tokens:
+                raise BudgetExceededError("remaining attested Gemini input-token quota is insufficient")
             if spent + estimate > self.budget_usd + 1e-12:
                 raise BudgetExceededError("remaining experiment budget is insufficient for conservative request estimate")
             reservation_id = uuid.uuid4().hex
@@ -188,6 +272,7 @@ class ExperimentBudget:
             state = self._read_state()
             self._validate_state(state)
         return {**state, "api_attempts": len(state["attempts"]),
+                "input_tokens_reserved": sum(int(item["input_token_bound"]) for item in state["attempts"]),
                 "estimated_spend_usd": round(sum(float(item["estimated_cost_usd"])
                                                    for item in state["attempts"]), 8),
                 "remaining_estimate_usd": round(self.budget_usd - sum(float(item["estimated_cost_usd"])
@@ -245,11 +330,9 @@ def is_transient(exc: Exception) -> bool:
     """Retry short temporary failures, not daily quota exhaustion or long waits."""
     message = f"{type(exc).__name__} {exc}".lower()
     delay = retry_after_seconds(exc)
-    if (
-        "perday" in message
-        or "per_day" in message
-        or (delay is not None and delay > LONG_WAIT_S)
-    ):
+    if (any(token in message for token in ("perday", "per_day", "daily quota", "quota exceeded",
+                                           "quota_exceeded", "requests per day", "tokens per day")) or
+            (delay is not None and delay > LONG_WAIT_S)):
         return False
 
     for attr in ("status_code", "code", "http_status"):
@@ -283,6 +366,24 @@ class BaseLLM:
         self.settings = settings or Settings()
         self.use_cache = self.settings.use_cache if use_cache is None else use_cache
         self.usage: list[dict] = []
+        self.free_tier_attestation = None
+        if self.settings.billing_mode == "gemini_free":
+            if self.name != "gemini":
+                raise ConfigError("gemini_free billing mode is valid only for Gemini")
+            if not all((self.settings.gemini_free_tier_attestation,
+                        self.settings.experiment_budget_path, self.settings.experiment_budget_usd,
+                        self.settings.experiment_max_api_attempts, self.settings.experiment_max_input_tokens)):
+                raise ConfigError("Gemini free-tier mode requires attestation and persistent attempt/token budget")
+            self.free_tier_attestation = validate_gemini_free_tier_attestation(
+                self.settings.gemini_free_tier_attestation, model=self.model,
+                max_api_attempts=self.settings.experiment_max_api_attempts,
+                input_token_floor=self.settings.experiment_input_token_floor,
+            )
+            if (self.settings.experiment_max_input_tokens !=
+                    self.free_tier_attestation["quota"]["remaining_input_tokens_today"]):
+                raise ConfigError("configured Gemini input-token cap does not match the attested remaining quota")
+        elif self.settings.billing_mode != "standard":
+            raise ConfigError(f"unknown billing mode '{self.settings.billing_mode}'")
         budget_values = (self.settings.experiment_budget_path, self.settings.experiment_budget_usd,
                          self.settings.experiment_max_api_attempts)
         if any(value is not None for value in budget_values) and not all(value is not None for value in budget_values):
@@ -290,7 +391,8 @@ class BaseLLM:
         self.experiment_budget = (
             ExperimentBudget(self.settings.experiment_budget_path,
                              budget_usd=self.settings.experiment_budget_usd,
-                             max_api_attempts=self.settings.experiment_max_api_attempts)
+                             max_api_attempts=self.settings.experiment_max_api_attempts,
+                             max_input_tokens=self.settings.experiment_max_input_tokens)
             if self.name in PRICED_PROVIDERS and all(value is not None for value in budget_values) else None
         )
 
@@ -310,11 +412,12 @@ class BaseLLM:
         cache_file = self.settings.cache_dir / f"{key}.json"
         if self.use_cache and cache_file.exists():
             data = json.loads(cache_file.read_text())
-            resp = LLMResponse(**{**data, "cached": True, "cost_usd": 0.0, "latency_s": 0.0})
+            resp = LLMResponse(**{**data, "cached": True, "cost_usd": 0.0, "billable_cost_usd": 0.0,
+                                  "latency_s": 0.0})
             self._record(stage, resp)
             return resp
 
-        spent = sum(u["cost_usd"] for u in self.usage)
+        spent = sum(u["paid_tier_equivalent_cost_usd"] for u in self.usage)
         if spent >= self.settings.max_cost_usd:
             raise BudgetExceededError(
                 f"LLM spend ${spent:.4f} reached the per-run cap ${self.settings.max_cost_usd:.2f} (AA_MAX_COST_USD)")
@@ -351,6 +454,12 @@ class BaseLLM:
                     if self.name in PRICED_PROVIDERS:
                         raise
                     resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
+                resp.paid_tier_equivalent_cost_usd = resp.cost_usd
+                if self.settings.billing_mode == "gemini_free":
+                    resp.cost_usd = 0.0
+                    resp.billable_cost_usd = 0.0
+                elif self.name == "mock":
+                    resp.billable_cost_usd = 0.0
                 if reservation_id is not None:
                     self.experiment_budget.settle(reservation_id, resp.input_tokens, resp.output_tokens)
                 break
@@ -371,19 +480,27 @@ class BaseLLM:
                 "input_tokens": r.input_tokens,
                 "output_tokens": r.output_tokens,
                 "cost_usd": r.cost_usd,
+                "paid_tier_equivalent_cost_usd": (r.paid_tier_equivalent_cost_usd
+                                                   if r.paid_tier_equivalent_cost_usd is not None else r.cost_usd),
+                "billable_cost_usd": r.billable_cost_usd,
                 "latency_s": r.latency_s,
                 "cached": r.cached,
             }
         )
         log(logger, "llm_call", stage=stage, model=self.model, tokens_in=r.input_tokens,
-            tokens_out=r.output_tokens, cost_usd=round(r.cost_usd, 6), cached=r.cached)
+            tokens_out=r.output_tokens, cost_usd=round(r.cost_usd, 6),
+            paid_tier_equivalent_cost_usd=round(self.usage[-1]["paid_tier_equivalent_cost_usd"], 6),
+            billable_cost_usd=r.billable_cost_usd, cached=r.cached)
 
     def totals(self) -> dict:
         return {
             "calls": len(self.usage),
             "input_tokens": sum(u["input_tokens"] for u in self.usage),
             "output_tokens": sum(u["output_tokens"] for u in self.usage),
-            "cost_usd": round(sum(u["cost_usd"] for u in self.usage), 6),
+            "cost_usd": round(sum(u["cost_usd"] for u in self.usage), 8),
+            "paid_tier_equivalent_cost_usd": round(sum(u["paid_tier_equivalent_cost_usd"] for u in self.usage), 8),
+            "billable_cost_usd": (round(sum(u["billable_cost_usd"] for u in self.usage), 8)
+                                  if all(u["billable_cost_usd"] is not None for u in self.usage) else None),
             "latency_s": round(sum(u["latency_s"] for u in self.usage), 3),
         }
 

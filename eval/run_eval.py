@@ -25,7 +25,15 @@ from pathlib import Path
 import pandas as pd
 
 from autoanalyst.config import Settings
-from autoanalyst.llm import PRICED_PROVIDERS, PRICES, ConfigError, ExperimentBudget, estimate_cost
+from autoanalyst.llm import (
+    GEMINI_FREE_TIER_MODELS,
+    PRICED_PROVIDERS,
+    PRICES,
+    ConfigError,
+    ExperimentBudget,
+    estimate_cost,
+    validate_gemini_free_tier_attestation,
+)
 from autoanalyst.pipeline import load_run, run_pipeline
 from autoanalyst.verifier import extract_numbers, number_matches
 
@@ -317,6 +325,7 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
         "started_at": datetime.now(timezone.utc).isoformat(), "dataset": dataset,
         "dataset_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "dataset_rows": meta["rows"],
         "dataset_seed": seed, "provider": provider, "model_id": model_id,
+        "billing_mode": base.billing_mode,
         "result_class": "mock_integration" if provider.startswith("mock") else "real_model",
         "repair": repair, "repeat": repeat, "git_revision": git_revision(), "git_dirty": git_is_dirty(),
         "temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
@@ -370,7 +379,10 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 experiment_budget_path=base.experiment_budget_path,
                 experiment_budget_usd=base.experiment_budget_usd,
                 experiment_max_api_attempts=base.experiment_max_api_attempts,
+                experiment_max_input_tokens=base.experiment_max_input_tokens,
                 experiment_input_token_floor=base.experiment_input_token_floor,
+                billing_mode=base.billing_mode,
+                gemini_free_tier_attestation=base.gemini_free_tier_attestation,
             )
             run = run_pipeline(source, configured, repair=repair, run_id=run_id)
         except Exception as exc:
@@ -386,6 +398,8 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 "finished_at": datetime.now(timezone.utc).isoformat(), "status": "failed", "needs_review": None,
                 "latency_s": round(elapsed, 3), "input_tokens": usage.get("input_tokens"),
                 "output_tokens": usage.get("output_tokens"), "cost_usd": usage.get("cost_usd"),
+                "paid_tier_equivalent_cost_usd": usage.get("paid_tier_equivalent_cost_usd"),
+                "billable_cost_usd": usage.get("billable_cost_usd"), "provider_invoice_cost_usd": None,
                 "stage_timings": json.dumps(failure.get("stage_timings", {}), sort_keys=True),
                 "failure_type": type(exc).__name__,
                 "failure_stage": failure.get("stage", "pipeline" if configured is not None else "setup"),
@@ -395,10 +409,12 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 budget_state = ExperimentBudget(
                     configured.experiment_budget_path, budget_usd=configured.experiment_budget_usd,
                     max_api_attempts=configured.experiment_max_api_attempts,
+                    max_input_tokens=configured.experiment_max_input_tokens,
                 ).snapshot()
                 row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
                             "budget_remaining_usd": budget_state["remaining_estimate_usd"],
-                            "budget_api_attempts": budget_state["api_attempts"]})
+                            "budget_api_attempts": budget_state["api_attempts"],
+                            "budget_input_tokens_reserved": budget_state["input_tokens_reserved"]})
             if on_update:
                 on_update(row)
             return row
@@ -416,6 +432,8 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             "covered": sorted(covered), "missed": sorted({i.id for i in insights} - covered),
             "latency_s": round(wall, 3), "input_tokens": usage.get("input_tokens"),
             "output_tokens": usage.get("output_tokens"), "cost_usd": usage.get("cost_usd"),
+            "paid_tier_equivalent_cost_usd": usage.get("paid_tier_equivalent_cost_usd"),
+            "billable_cost_usd": usage.get("billable_cost_usd"), "provider_invoice_cost_usd": None,
             "llm_calls": usage.get("calls"), "stage_timings": json.dumps(run.get("stage_timings", {}), sort_keys=True),
             "failure_type": None, "failure_stage": None, "failure_category": None,
             "repair_attempts_reported": run.get("repairs", 0),
@@ -424,10 +442,12 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             budget_state = ExperimentBudget(
                 configured.experiment_budget_path, budget_usd=configured.experiment_budget_usd,
                 max_api_attempts=configured.experiment_max_api_attempts,
+                max_input_tokens=configured.experiment_max_input_tokens,
             ).snapshot()
             row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
                         "budget_remaining_usd": budget_state["remaining_estimate_usd"],
-                        "budget_api_attempts": budget_state["api_attempts"]})
+                        "budget_api_attempts": budget_state["api_attempts"],
+                        "budget_input_tokens_reserved": budget_state["input_tokens_reserved"]})
         if on_update:
             on_update(row)
         return row
@@ -518,6 +538,10 @@ def main(argv=None) -> int:
     ap.add_argument("--validate-pilot-manifest", action="store_true",
                     help="validate the prepared manifest offline and exit")
     ap.add_argument("--pilot-manifest", default="eval/pilots/week6-3a-sales.json")
+    ap.add_argument("--gemini-free-tier-attestation",
+                    help="recent operator-verified JSON evidence for a non-billing Gemini Free Tier project")
+    ap.add_argument("--validate-gemini-free-tier-attestation", action="store_true",
+                    help="validate Gemini Free Tier evidence offline and exit")
     ap.add_argument("--assumed-input-tokens", type=int, default=20_000)
     ap.add_argument("--assumed-output-tokens", type=int, default=8_000)
     args = ap.parse_args(argv)
@@ -530,6 +554,15 @@ def main(argv=None) -> int:
         raise SystemExit(f"unknown datasets: {unknown}")
     if args.repeats < 1:
         raise SystemExit("--repeats must be at least 1")
+    if args.validate_gemini_free_tier_attestation:
+        if not args.gemini_free_tier_attestation:
+            raise SystemExit("--validate-gemini-free-tier-attestation requires --gemini-free-tier-attestation")
+        proof = validate_gemini_free_tier_attestation(
+            args.gemini_free_tier_attestation, model=args.models or "gemini-3.8-flash",
+            max_api_attempts=args.max_api_attempts, input_token_floor=Settings().experiment_input_token_floor,
+        )
+        print(json.dumps({"valid": True, "attestation": proof}, indent=2))
+        return 0
     if args.validate_pilot_manifest:
         print(json.dumps(validate_pilot_manifest(args.pilot_manifest), indent=2))
         return 0
@@ -561,6 +594,36 @@ def main(argv=None) -> int:
             estimate_cost(model_id, 0, 0)
         except ConfigError as exc:
             raise SystemExit(str(exc)) from exc
+    free_attestation = None
+    if args.gemini_free_tier_attestation:
+        if (datasets != ["sales"] or providers != ["gemini"] or
+                model_ids.get("gemini") not in GEMINI_FREE_TIER_MODELS or args.repeats != 1 or
+                not args.no_ablation or args.continue_budget_from is not None):
+            raise SystemExit(
+                "Gemini Free Tier mode permits only frozen sales, Gemini 3.8 Flash, one repeat, "
+                "repair enabled, and a fresh budget"
+            )
+        if not args.experiment_id:
+            raise SystemExit("Gemini Free Tier mode requires a new explicit --experiment-id")
+        if args.budget_usd is None or not math.isfinite(args.budget_usd) or args.budget_usd <= 0:
+            raise SystemExit("Gemini Free Tier mode requires a positive paid-tier-equivalent --budget-usd")
+        try:
+            free_attestation = validate_gemini_free_tier_attestation(
+                args.gemini_free_tier_attestation, model=model_ids["gemini"],
+                max_api_attempts=args.max_api_attempts,
+                input_token_floor=base.experiment_input_token_floor,
+            )
+        except ConfigError as exc:
+            raise SystemExit(str(exc)) from exc
+        frozen_sales = _frozen_metadata("sales")
+        sales_path = FROZEN_ROOT / frozen_sales["file"]
+        if hashlib.sha256(sales_path.read_bytes()).hexdigest() != frozen_sales["sha256"]:
+            raise SystemExit("frozen sales dataset hash changed; refusing Gemini Free Tier run")
+        base = replace(
+            base, billing_mode="gemini_free",
+            gemini_free_tier_attestation=Path(args.gemini_free_tier_attestation),
+            experiment_max_input_tokens=free_attestation["quota"]["remaining_input_tokens_today"],
+        )
     if real_providers and git_is_dirty():
         raise SystemExit("real-model evaluation requires a clean Git worktree for a reproducible revision")
 
@@ -582,6 +645,9 @@ def main(argv=None) -> int:
                      "experiment_budget_usd": args.budget_usd if real_providers else None,
                      "max_api_attempts": args.max_api_attempts if real_providers else None,
                      "concurrency": 1},
+        "billing_mode": base.billing_mode,
+        "billing_note": ("billable cost is estimated at $0 only conditional on the attested non-billing project; "
+                         "paid_tier_equivalent_cost_usd is the paid-rate comparison estimate") if free_attestation else None,
         "manual_minutes": manual,
         "status": "running",
     }
@@ -592,13 +658,20 @@ def main(argv=None) -> int:
         budget = ExperimentBudget(base.experiment_budget_path if not args.continue_budget_from
                                   else args.continue_budget_from,
                                   budget_usd=base.experiment_budget_usd,
-                                  max_api_attempts=base.experiment_max_api_attempts)
+                                  max_api_attempts=base.experiment_max_api_attempts,
+                                  max_input_tokens=base.experiment_max_input_tokens)
         if args.continue_budget_from:
             budget.copy_to(base.experiment_budget_path)
         else:
             ExperimentBudget(base.experiment_budget_path, budget_usd=base.experiment_budget_usd,
-                             max_api_attempts=base.experiment_max_api_attempts)
+                             max_api_attempts=base.experiment_max_api_attempts,
+                             max_input_tokens=base.experiment_max_input_tokens)
         experiment["budget_continued_from"] = args.continue_budget_from
+        if free_attestation:
+            experiment["gemini_free_tier_attestation"] = {
+                "sha256": hashlib.sha256(Path(args.gemini_free_tier_attestation).read_bytes()).hexdigest(),
+                **free_attestation,
+            }
     from .hallucination_eval import DATASET as labeled_cases_path
     from .hallucination_eval import evaluate as evaluate_labeled_cases
 
