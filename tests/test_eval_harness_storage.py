@@ -155,6 +155,50 @@ def test_run_condition_records_identity_settings_tokens_and_failure_safely(monke
     assert "secret" not in json.dumps(failed) and "OPENAI_API_KEY" not in json.dumps(failed)
 
 
+def test_gemini_36_free_attempt_metadata_and_costs_persist(tmp_path, monkeypatch):
+    out = create_experiment_dir(tmp_path, "gemini36-free-run")
+    base = Settings(
+        provider="gemini", model="gemini-3.6-flash", data_dir=tmp_path / "lake",
+        cache_dir=tmp_path / "cache", use_cache=False, billing_mode="gemini_free",
+        experiment_budget_path=out / "budget.json", experiment_budget_usd=1,
+        experiment_max_api_attempts=4, experiment_max_input_tokens=80_000,
+    )
+
+    def fake_pipeline(_path, _settings, *, repair, run_id):
+        assert repair is True
+        return {
+            "run_id": run_id, "model": "gemini-3.6-flash", "status": "pending_review", "needs_review": True,
+            "narrative": {"summary": "Computed summary", "findings": [], "caveats": [], "next_steps": []},
+            "raw_verification": {"total": 1, "grounded": 1, "weak": 0, "unsupported": 0,
+                                 "ignored": 0, "score": 1, "semantic_checks": []},
+            "verification": {"total": 1, "grounded": 1, "weak": 0, "unsupported": 0,
+                             "ignored": 0, "score": 1,
+                             "semantic_checks": [{"status": "uncertain"}]},
+            "steps": [{"ok": True, "attempts": 2}], "repairs": 1,
+            "usage": {"input_tokens": 8, "output_tokens": 12, "cost_usd": 0.0,
+                      "billable_cost_usd": 0.0, "paid_tier_equivalent_cost_usd": 0.000051},
+            "stage_timings": {"plan": 0.1, "execute": 0.2, "total": 0.4},
+        }
+
+    monkeypatch.setattr("eval.run_eval.run_pipeline", fake_pipeline)
+    row = run_condition(
+        "sales", "gemini", "gemini-3.6-flash", True, 0, 0, base,
+        experiment_id=out.name, output_dir=out, on_update=lambda current: persist_attempt(out, current),
+    )
+    stored = pd.read_csv(out / "results.csv").iloc[0]
+    assert stored["model_id"] == "gemini-3.6-flash"
+    assert stored["billing_mode"] == "gemini_free"
+    assert stored["status"] == "pending_review" and bool(stored["needs_review"])
+    assert stored["input_tokens"] == 8 and stored["output_tokens"] == 12
+    assert stored["cost_usd"] == 0 and stored["billable_cost_usd"] == 0
+    assert stored["paid_tier_equivalent_cost_usd"] == pytest.approx(0.000051)
+    assert stored["numeric_grounding_score_final"] == 1
+    assert stored["semantic_uncertain_final"] == 1
+    assert stored["code_repair_attempts"] == 1 and stored["narrative_repair_attempts"] == 1
+    assert pd.isna(stored["temperature"])  # CSV represents omitted temperature as NaN.
+    assert row["attempt_id"] == stored["attempt_id"]
+
+
 def test_summary_keeps_mock_and_real_model_rows_separate():
     frame = pd.DataFrame([
         {"dataset": "sales", "attempt_id": "a", "provider": "mock", "model_id": "mock-analyst-1", "result_class": "mock_integration",

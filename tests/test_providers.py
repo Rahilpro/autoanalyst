@@ -75,6 +75,25 @@ def test_gemini_adapter_counts_thinking_tokens_and_sets_json_mode(tmp_path, monk
     assert (r.input_tokens, r.output_tokens) == (10, 25)  # thinking tokens are billed as output
 
 
+def test_gemini_36_adapter_omits_deprecated_temperature_parameter(tmp_path, monkeypatch):
+    seen = {}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            seen.update(kwargs)
+            usage = types.SimpleNamespace(prompt_token_count=8, candidates_token_count=12,
+                                          thoughts_token_count=0)
+            return types.SimpleNamespace(text='{"ok": true}', usage_metadata=usage)
+
+    monkeypatch.setattr("google.genai.Client", lambda **_kwargs: types.SimpleNamespace(models=Models()))
+    llm = GeminiLLM("gemini-3.6-flash", Settings(cache_dir=tmp_path, use_cache=False))
+    result = llm.complete("system", "user", max_tokens=16)
+    config = seen["config"].model_dump(exclude_none=True)
+    assert seen["model"] == "gemini-3.6-flash"
+    assert "temperature" not in config
+    assert result.input_tokens == 8 and result.output_tokens == 12
+
+
 def test_missing_key_gives_actionable_error(monkeypatch):
     for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
         monkeypatch.delenv(k, raising=False)

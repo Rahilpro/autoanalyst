@@ -30,6 +30,17 @@ def test_pii_never_reaches_the_llm(sales_csv, settings):
     assert not any("customer_email" in p and "redacted_pii" not in p for p in llm.prompts)
 
 
+def test_gemini_36_evaluation_keeps_existing_prompt_pii_filtering(sales_csv, settings):
+    from dataclasses import replace
+
+    configured = replace(settings, provider="gemini", model="gemini-3.6-flash")
+    llm = ScriptedLLM({"plan": {"steps": []}, "narrate": {"summary": "x", "findings": []}}, configured)
+    run_pipeline(sales_csv, configured, llm=llm)
+    assert llm.prompts
+    assert not any("secret-corp.com" in prompt for prompt in llm.prompts)
+    assert not any("customer_email" in prompt and "redacted_pii" not in prompt for prompt in llm.prompts)
+
+
 def test_sensitive_identifiers_are_not_available_to_analysis_code(tmp_path, settings):
     from dataclasses import replace
 

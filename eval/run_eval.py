@@ -44,9 +44,13 @@ EXPERIMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MODEL_WARNINGS = {
     "gpt-5-mini": "OpenAI model documentation marks GPT-5 mini deprecated; confirm availability before a pilot.",
     "gemini-3.8-flash": "Published introductory rate ends 2026-12-31; recheck current pricing before a pilot.",
+    "gemini-3.6-flash": "Published introductory rate ends 2026-12-31; recheck current pricing before a pilot.",
 }
 PILOT_BLOCKED_MODELS = {"gpt-5-mini"}
-PRICE_VALID_THROUGH = {"gemini-3.8-flash": date(2026, 12, 31)}
+PRICE_VALID_THROUGH = {
+    "gemini-3.8-flash": date(2026, 12, 31),
+    "gemini-3.6-flash": date(2026, 12, 31),
+}
 
 
 def validate_pilot_manifest(path: str | Path) -> dict:
@@ -328,7 +332,8 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
         "billing_mode": base.billing_mode,
         "result_class": "mock_integration" if provider.startswith("mock") else "real_model",
         "repair": repair, "repeat": repeat, "git_revision": git_revision(), "git_dirty": git_is_dirty(),
-        "temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
+        "temperature": (None if provider == "gemini" and model_id == "gemini-3.6-flash" else 0.0),
+        "cache_enabled": False, "max_steps": base.max_steps,
         "max_step_repairs": base.max_step_repairs, "max_narrative_repairs": base.max_narrative_repairs,
         "max_cost_usd_per_run": base.max_cost_usd,
     }
@@ -600,7 +605,7 @@ def main(argv=None) -> int:
                 model_ids.get("gemini") not in GEMINI_FREE_TIER_MODELS or args.repeats != 1 or
                 not args.no_ablation or args.continue_budget_from is not None):
             raise SystemExit(
-                "Gemini Free Tier mode permits only frozen sales, Gemini 3.8 Flash, one repeat, "
+                "Gemini Free Tier mode permits only frozen sales, one allowlisted Gemini model, one repeat, "
                 "repair enabled, and a fresh budget"
             )
         if not args.experiment_id:
@@ -638,7 +643,12 @@ def main(argv=None) -> int:
         "datasets": {name: freeze["datasets"][name] for name in datasets},
         "providers_and_models": model_ids, "repeats": args.repeats,
         "repair_conditions": [True] if args.no_ablation else [True, False],
-        "settings": {"temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
+        "settings": {"temperature": (None if "gemini-3.6-flash" in model_ids.values() else 0.0),
+                     "temperature_by_provider": {
+                         p: None if p == "gemini" and m == "gemini-3.6-flash" else 0.0
+                         for p, m in model_ids.items()
+                     },
+                     "cache_enabled": False, "max_steps": base.max_steps,
                      "max_step_repairs": base.max_step_repairs,
                      "max_narrative_repairs": base.max_narrative_repairs,
                      "max_cost_usd_per_run": base.max_cost_usd,

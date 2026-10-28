@@ -15,12 +15,13 @@ from autoanalyst.llm import (
 )
 
 
-def attestation(**updates):
+def attestation(model_id="gemini-3.8-flash", **updates):
     now = datetime.now(timezone.utc)
+    # Synthetic test fixture only; never use these quotas as account evidence.
     value = {
         "schema_version": 1,
         "provider": "gemini",
-        "model_id": "gemini-3.8-flash",
+        "model_id": model_id,
         "usage_tier": "free",
         "project_billing_enabled": False,
         "model_available_in_free_tier": True,
@@ -29,6 +30,7 @@ def attestation(**updates):
             "requests_per_minute": 5,
             "input_tokens_per_minute": 250_000,
             "requests_per_day": 20,
+            **({"model_id": model_id} if model_id == "gemini-3.6-flash" else {}),
         },
         "observed_usage": {
             "status": "available",
@@ -88,6 +90,111 @@ def test_free_tier_attestation_must_be_recent(tmp_path):
     with pytest.raises((ConfigError, ValueError), match="stale|24 hours|recent"):
         validate_gemini_free_tier_attestation(proof, model="gemini-3.8-flash",
                                                max_api_attempts=10, input_token_floor=20_000)
+
+
+def test_gemini_36_attestation_is_model_specific_and_does_not_reuse_38_evidence(tmp_path):
+    proof = tmp_path / "gemini36.json"
+    proof.write_text(json.dumps(attestation(model_id="gemini-3.8-flash")))
+    with pytest.raises(ConfigError, match="confirm this model"):
+        validate_gemini_free_tier_attestation(
+            proof, model="gemini-3.6-flash", max_api_attempts=4, input_token_floor=20_000,
+        )
+
+    proof.write_text(json.dumps(attestation(model_id="gemini-3.6-flash")))
+    checked = validate_gemini_free_tier_attestation(
+        proof, model="gemini-3.6-flash", max_api_attempts=4, input_token_floor=20_000,
+    )
+    assert checked["model_id"] == "gemini-3.6-flash"
+    assert checked["quota_limits"]["model_id"] == "gemini-3.6-flash"
+
+    wrong_quota = attestation(model_id="gemini-3.6-flash")
+    wrong_quota["quota_limits"]["model_id"] = "gemini-3.8-flash"
+    proof.write_text(json.dumps(wrong_quota))
+    with pytest.raises(ConfigError, match="quota evidence must identify the selected model"):
+        validate_gemini_free_tier_attestation(
+            proof, model="gemini-3.6-flash", max_api_attempts=4, input_token_floor=20_000,
+        )
+
+
+def test_gemini_36_unknown_current_usage_remains_fail_closed(tmp_path):
+    proof = tmp_path / "gemini36-unknown.json"
+    proof.write_text(json.dumps(attestation(
+        model_id="gemini-3.6-flash",
+        observed_usage={"status": "unavailable", "requests_today": None,
+                        "input_tokens_current_minute": None, "observed_at_utc": None},
+    )))
+    with pytest.raises(ConfigError, match="usage telemetry unavailable"):
+        validate_gemini_free_tier_attestation(
+            proof, model="gemini-3.6-flash", max_api_attempts=4, input_token_floor=20_000,
+        )
+
+
+def test_gemini_36_free_tier_client_keeps_paid_estimate_and_budget_guards(tmp_path):
+    proof = tmp_path / "gemini36.json"
+    proof.write_text(json.dumps(attestation(model_id="gemini-3.6-flash")))
+    settings = Settings(provider="gemini", model="gemini-3.6-flash", billing_mode="gemini_free",
+                        gemini_free_tier_attestation=proof, experiment_input_token_floor=20_000,
+                        experiment_budget_path=tmp_path / "budget.json", experiment_budget_usd=1,
+                        experiment_max_api_attempts=4, experiment_max_input_tokens=80_000)
+
+    class FakeGemini(BaseLLM):
+        name = "gemini"
+
+        def _call(self, system, user, max_tokens, temperature):
+            return LLMResponse("ok", input_tokens=100, output_tokens=50)
+
+    response = FakeGemini("gemini-3.6-flash", settings, use_cache=False).complete("sys", "user")
+    assert response.billable_cost_usd == 0
+    assert response.cost_usd == 0
+    assert response.paid_tier_equivalent_cost_usd == pytest.approx(0.0002625)
+    from autoanalyst.llm import ExperimentBudget
+
+    snapshot = ExperimentBudget(settings.experiment_budget_path, budget_usd=1, max_api_attempts=4,
+                                max_input_tokens=80_000).snapshot()
+    assert snapshot["api_attempts"] == 1
+
+
+def test_free_eval_schedules_only_attested_gemini_36_sales_model_offline(tmp_path, monkeypatch, capsys):
+    from datetime import datetime, timezone
+
+    import eval.run_eval as harness
+    import pandas as pd
+
+    proof = tmp_path / "gemini36-attestation.json"
+    proof.write_text(json.dumps(attestation(model_id="gemini-3.6-flash")))
+    captured = []
+
+    def fake_condition(dataset, provider, model, repair, seed, repeat, base, *,
+                       experiment_id, output_dir, on_update):
+        captured.append((dataset, provider, model, repair, seed, repeat, base.billing_mode))
+        row = harness._base_row(
+            dataset, provider, model, repair, seed, repeat, base, experiment_id,
+            harness.FROZEN_ROOT / f"{dataset}.csv", f"fake-{experiment_id}",
+        )
+        row.update(status="completed", finished_at=datetime.now(timezone.utc).isoformat(),
+                   needs_review=False, latency_s=0.1)
+        on_update(row)
+        return row
+
+    monkeypatch.setattr(harness, "run_condition", fake_condition)
+    monkeypatch.setattr(harness, "git_is_dirty", lambda: False)
+    out = tmp_path / "experiments"
+    experiment_id = "offline-gemini36-free-sales"
+    result = main([
+        "--datasets", "sales", "--providers", "gemini", "--models", "gemini-3.6-flash",
+        "--repeats", "1", "--no-ablation", "--out", str(out),
+        "--experiment-id", experiment_id, "--budget-usd", "10", "--max-api-attempts", "4",
+        "--gemini-free-tier-attestation", str(proof),
+    ])
+    assert result == 0
+    assert captured == [("sales", "gemini", "gemini-3.6-flash", True, 0, 0, "gemini_free")]
+    experiment = json.loads((out / experiment_id / "experiment.json").read_text())
+    rows = pd.read_csv(out / experiment_id / "results.csv")
+    assert experiment["providers_and_models"] == {"gemini": "gemini-3.6-flash"}
+    assert experiment["settings"]["concurrency"] == 1
+    assert rows["model_id"].tolist() == ["gemini-3.6-flash"]
+    assert pd.isna(rows.iloc[0]["temperature"])
+    capsys.readouterr()
 
 
 def test_free_gemini_cost_is_zero_only_with_verified_attestation_and_keeps_paid_equivalent(tmp_path):

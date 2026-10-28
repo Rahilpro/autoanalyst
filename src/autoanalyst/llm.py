@@ -31,12 +31,12 @@ PRICES: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.5, 10.0),
     "gemini-3.8-flash": (0.75, 3.75),  # official introductory rates through 2026-12-31; checked 2026-10-28
-    "gemini-3.6-flash": (0.75, 3.75),
+    "gemini-3.6-flash": (0.75, 3.75),  # official standard rates through 2026-12-31; checked 2026-10-28
     "gemini-3.5-flash": (1.50, 9.0),
 }
 FREE_MODELS = {"mock-analyst-1", "mock-noisy-1"}
-GEMINI_FREE_TIER_MODELS = {"gemini-3.8-flash"}
-GEMINI_FREE_TIER_PRICES = {"gemini-3.8-flash": (0.0, 0.0)}
+GEMINI_FREE_TIER_MODELS = {"gemini-3.8-flash", "gemini-3.6-flash"}
+GEMINI_FREE_TIER_PRICES = {"gemini-3.8-flash": (0.0, 0.0), "gemini-3.6-flash": (0.0, 0.0)}
 GEMINI_FREE_TIER_PROBE_MODELS = {"gemini-3.8-flash", "gemini-3.6-flash"}
 PRICED_PROVIDERS = {"anthropic", "openai", "gemini"}
 KEY_ENV = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("OPENAI_API_KEY",),
@@ -131,6 +131,8 @@ def validate_gemini_free_tier_attestation(
         raise ConfigError("Gemini configured quota limits are incomplete") from None
     if min(requests_per_minute, input_per_minute, requests_per_day) <= 0:
         raise ConfigError("Gemini configured quota limit is zero or unknown; refusing free-tier execution")
+    if model == "gemini-3.6-flash" and limits.get("model_id") != model:
+        raise ConfigError("Gemini 3.6 Flash quota evidence must identify the selected model")
     if max_api_attempts > requests_per_day or max_api_attempts > requests_per_minute:
         raise ConfigError("local request-attempt cap exceeds configured daily or per-minute request limit")
     if max_api_attempts * input_token_floor > input_per_minute:
@@ -177,7 +179,8 @@ def validate_gemini_free_tier_attestation(
         "paid_equivalent_rate_usd_per_million_tokens": expected_paid,
         "quota_limits": {"requests_per_minute": requests_per_minute,
                          "input_tokens_per_minute": input_per_minute,
-                         "requests_per_day": requests_per_day},
+                         "requests_per_day": requests_per_day,
+                         **({"model_id": model} if model == "gemini-3.6-flash" else {})},
         "observed_usage": {"status": "available", "requests_today": requests_today_used,
                            "input_tokens_current_minute": input_tokens_minute_used,
                            "observed_at_utc": usage_checked.isoformat()},
@@ -602,15 +605,17 @@ class GeminiLLM(BaseLLM):
         retry_options = types.HttpRetryOptions(attempts=1)
         client = genai.Client(http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000,
                                                               retry_options=retry_options))
+        generation_config = {
+            "system_instruction": system,
+            "max_output_tokens": max_tokens * 3,  # thinking tokens count against this budget
+            "response_mime_type": "application/json",
+        }
+        if self.model != "gemini-3.6-flash":
+            generation_config["temperature"] = temperature
         resp = client.models.generate_content(
             model=self.model,
             contents=user,
-            config=types.GenerateContentConfig(
-                system_instruction=system,
-                temperature=temperature,
-                max_output_tokens=max_tokens * 3,  # thinking tokens count against this budget
-                response_mime_type="application/json",
-            ),
+            config=types.GenerateContentConfig(**generation_config),
         )
         text = resp.text or ""
         if not text:
