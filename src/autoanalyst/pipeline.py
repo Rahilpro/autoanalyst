@@ -32,14 +32,26 @@ DEFAULT_GOAL = "Summarise the most decision-relevant patterns in this dataset."
 def read_table(path: Path) -> pd.DataFrame:
     suf = path.suffix.lower()
     if suf in (".csv", ".txt"):
-        return pd.read_csv(path, dtype=str)  # text first: the cleaner decides types, so "02134" keeps its zero
+        # Blank CSV fields are missing; literal category values such as "None" remain text.
+        return _read_delimited(path, sep=",")
     if suf == ".tsv":
-        return pd.read_csv(path, sep="\t", dtype=str)
+        return _read_delimited(path, sep="\t")
     if suf == ".parquet":
         return pd.read_parquet(path)
     if suf in (".xlsx", ".xls"):
         return pd.read_excel(path)  # needs openpyxl
     raise ValueError(f"Unsupported file type '{suf}' (use csv, tsv, parquet, xlsx)")
+
+
+def _read_delimited(path: Path, *, sep: str) -> pd.DataFrame:
+    df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False, na_values=[""])
+    literal_none_rows = {
+        col: df.index[df[col].eq("None")].tolist()
+        for col in df.columns if df[col].eq("None").any()
+    }
+    if literal_none_rows:
+        df.attrs["literal_none_rows"] = literal_none_rows
+    return df
 
 
 @contextmanager

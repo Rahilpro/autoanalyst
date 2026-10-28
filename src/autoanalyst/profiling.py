@@ -78,6 +78,8 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     Returns the clean frame and a human-readable log. Entries starting with 'WARNING:' become report caveats."""
     log: list[str] = []
     df = df.copy()
+    literal_none_rows = df.attrs.pop("literal_none_rows", {})
+    original_cols = list(df.columns)
     new_cols, seen = [], {}
     for c in df.columns:
         base = snake(c)
@@ -87,12 +89,15 @@ def clean_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
         log.append("Standardised column names to snake_case.")
     df.columns = new_cols
 
-    for col in df.columns:
+    for position, col in enumerate(df.columns):
         s = df[col]
         if not (pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s)):
             continue
         s = s.astype("string").str.strip()
         placeholder = s.str.lower().isin(MISSING_TOKENS) & s.notna()
+        preserved_rows = literal_none_rows.get(original_cols[position], [])
+        if preserved_rows:
+            placeholder &= ~s.index.isin(preserved_rows)
         if placeholder.any():
             top = s[placeholder].value_counts().head(3)
             shown = ", ".join(f"'{k}' x{v}" for k, v in top.items() if k != "")

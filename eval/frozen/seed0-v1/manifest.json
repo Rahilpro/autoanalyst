@@ -1,0 +1,106 @@
+{
+  "freeze_id": "seed0-v1",
+  "seed": 0,
+  "missing_value_policy": "blank CSV fields are missing; nonblank category labels are preserved",
+  "input_format": "UTF-8 CSV, pandas to_csv(index=False, lineterminator=LF)",
+  "generator": "eval/datasets.py: make_dataset(name, seed=0)",
+  "generator_git_revision": "c86fd71",
+  "datasets": {
+    "sales": {
+      "file": "sales.csv",
+      "sha256": "9eaac2098376e0aebfa09f1ffd16c9b8649d97f66dd4c0b4ba4923816262052d",
+      "bytes": 144182,
+      "rows": 3000,
+      "columns": [
+        "order_id",
+        "order_date",
+        "region",
+        "product_category",
+        "revenue",
+        "units",
+        "unit_price",
+        "discount_pct"
+      ],
+      "dtypes": {
+        "order_id": "int64",
+        "order_date": "str",
+        "region": "str",
+        "product_category": "str",
+        "revenue": "float64",
+        "units": "int64",
+        "unit_price": "float64",
+        "discount_pct": "float64"
+      },
+      "missing_cells": {
+        "discount_pct": 244
+      },
+      "objective": "Describe order volume, regional/category revenue, monthly revenue trend, missing discounts, correlations, and outliers; do not imply causation."
+    },
+    "churn": {
+      "file": "churn.csv",
+      "sha256": "5a81194506b5785ca887d8e11c373d65a48a979107edb8f262302b749e77785b",
+      "bytes": 131604,
+      "rows": 2500,
+      "columns": [
+        "customer_id",
+        "churned",
+        "tenure_months",
+        "monthly_charges",
+        "total_charges",
+        "support_calls",
+        "contract",
+        "internet_service",
+        "payment_method"
+      ],
+      "dtypes": {
+        "customer_id": "str",
+        "churned": "int64",
+        "tenure_months": "int64",
+        "monthly_charges": "float64",
+        "total_charges": "float64",
+        "support_calls": "int64",
+        "contract": "str",
+        "internet_service": "str",
+        "payment_method": "str"
+      },
+      "missing_cells": {
+        "total_charges": 40
+      },
+      "objective": "Describe observed churn by contract, monthly charges by internet service, missingness, correlations, and support-call outliers; do not claim causal effects."
+    },
+    "healthcare": {
+      "file": "healthcare.csv",
+      "sha256": "6d8a6eaebe17b99a6e2e4f47ca36fc0cce530a8d9fb205a01ccdcb6e8f6fcd1b",
+      "bytes": 149228,
+      "rows": 2000,
+      "columns": [
+        "patient_id",
+        "admit_date",
+        "length_of_stay",
+        "age",
+        "num_procedures",
+        "readmitted_30d",
+        "department",
+        "insurance",
+        "bmi",
+        "patient_email"
+      ],
+      "dtypes": {
+        "patient_id": "int64",
+        "admit_date": "str",
+        "length_of_stay": "float64",
+        "age": "int64",
+        "num_procedures": "int64",
+        "readmitted_30d": "int64",
+        "department": "str",
+        "insurance": "str",
+        "bmi": "float64",
+        "patient_email": "str"
+      },
+      "missing_cells": {
+        "bmi": 61
+      },
+      "objective": "Describe length of stay by department, BMI missingness, readmission patterns, correlations, and outliers; do not make clinical or causal recommendations."
+    }
+  }
+}

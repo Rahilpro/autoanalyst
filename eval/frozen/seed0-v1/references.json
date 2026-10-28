@@ -1,0 +1,145 @@
+{
+  "method": "Pandas/numpy reference calculations in eval/datasets.py, computed from the same deterministic seed-0 frames before CSV serialization; formulas recorded per insight.",
+  "independent_of_pipeline": true,
+  "independence_limit": "Reference calculations share the repository, generator, and pandas/numpy stack; they are independently computed from AutoAnalyst pipeline results but have not been externally audited.",
+  "datasets": {
+    "sales": {
+      "insights": [
+        {
+          "id": "rows",
+          "description": "Number of orders",
+          "value": 3000.0,
+          "calculation": "row count of the frozen DataFrame"
+        },
+        {
+          "id": "missing_discount",
+          "description": "Percent of missing discount_pct",
+          "value": 8.13,
+          "calculation": "100 * discount_pct.isna().mean()"
+        },
+        {
+          "id": "top_region",
+          "description": "Highest mean revenue region",
+          "value": 210.07,
+          "calculation": "max(groupby(region).revenue.mean())"
+        },
+        {
+          "id": "bottom_region",
+          "description": "Lowest mean revenue region",
+          "value": 119.21,
+          "calculation": "min(groupby(region).revenue.mean())"
+        },
+        {
+          "id": "top_category",
+          "description": "Highest mean revenue category",
+          "value": 163.99,
+          "calculation": "max(groupby(product_category).revenue.mean())"
+        },
+        {
+          "id": "strongest_corr",
+          "description": "Strongest numeric correlation",
+          "value": 0.3384,
+          "calculation": "signed Pearson correlation with greatest absolute value among specified numeric columns"
+        },
+        {
+          "id": "revenue_outliers",
+          "description": "IQR outliers in revenue",
+          "value": 127.0,
+          "calculation": "Tukey 1.5*IQR count for revenue"
+        },
+        {
+          "id": "trend",
+          "description": "Percent change in monthly mean revenue, first to last month",
+          "value": 12.4,
+          "calculation": "100 * (last monthly mean revenue / first monthly mean revenue - 1)"
+        }
+      ]
+    },
+    "churn": {
+      "insights": [
+        {
+          "id": "rows",
+          "description": "Number of customers",
+          "value": 2500.0,
+          "calculation": "row count of the frozen DataFrame"
+        },
+        {
+          "id": "churn_m2m",
+          "description": "Churn rate, month-to-month contracts",
+          "value": 0.4185,
+          "calculation": "mean(churned) for Month-to-month"
+        },
+        {
+          "id": "churn_two_year",
+          "description": "Churn rate, two-year contracts",
+          "value": 0.0291,
+          "calculation": "mean(churned) for Two year"
+        },
+        {
+          "id": "fiber_charges",
+          "description": "Mean monthly charges, fiber customers",
+          "value": 65.15,
+          "calculation": "mean(monthly_charges) for Fiber"
+        },
+        {
+          "id": "missing_total",
+          "description": "Percent of missing total_charges",
+          "value": 1.6,
+          "calculation": "100 * total_charges.isna().mean()"
+        },
+        {
+          "id": "strongest_corr",
+          "description": "Strongest numeric correlation",
+          "value": 0.8239,
+          "calculation": "signed Pearson correlation with greatest absolute value among specified numeric columns"
+        },
+        {
+          "id": "calls_outliers",
+          "description": "IQR outliers in support_calls",
+          "value": 22.0,
+          "calculation": "Tukey 1.5*IQR count for support_calls"
+        }
+      ]
+    },
+    "healthcare": {
+      "insights": [
+        {
+          "id": "rows",
+          "description": "Number of admissions",
+          "value": 2000.0,
+          "calculation": "row count of the frozen DataFrame"
+        },
+        {
+          "id": "icu_los",
+          "description": "Mean length of stay, ICU",
+          "value": 14.54,
+          "calculation": "mean(length_of_stay) for ICU"
+        },
+        {
+          "id": "general_los",
+          "description": "Mean length of stay, General",
+          "value": 6.63,
+          "calculation": "mean(length_of_stay) for General"
+        },
+        {
+          "id": "missing_bmi",
+          "description": "Percent of missing bmi",
+          "value": 3.05,
+          "calculation": "100 * bmi.isna().mean()"
+        },
+        {
+          "id": "strongest_corr",
+          "description": "Strongest numeric correlation",
+          "value": 0.4646,
+          "calculation": "signed Pearson correlation with greatest absolute value among specified numeric columns"
+        },
+        {
+          "id": "los_outliers",
+          "description": "IQR outliers in length_of_stay",
+          "value": 60.0,
+          "calculation": "Tukey 1.5*IQR count for length_of_stay"
+        }
+      ]
+    }
+  }
+}

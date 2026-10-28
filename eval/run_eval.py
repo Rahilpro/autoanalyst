@@ -1,46 +1,52 @@
-"""Evaluation harness: LLM automated analysis vs an independently computed answer key (and your manual timing).
+"""Failure-safe evaluation harness for frozen datasets.
 
-Usage:
-  python -m eval.run_eval --datasets sales,churn,healthcare --providers mock,mock-noisy --repeats 3
-  python -m eval.run_eval --providers anthropic,openai --repeats 3 --manual-minutes sales=45,churn=40,healthcare=50
-
-Metric definitions (also in docs/EVALUATION.md):
-  hallucination_rate_raw    unsupported numbers / numbers checked, in the model's FIRST narrative draft.
-  hallucination_rate_final  same, after the verify-and-repair loop (equal to raw when repair is off).
-  insight_coverage          planted ground-truth insights whose value appears in the final narrative.
-  step_success_rate         analysis steps that ran successfully / steps planned.
-  reproducibility           mean pairwise Jaccard similarity of covered-insight sets across repeats.
-  latency_s / cost_usd      end-to-end wall time and LLM spend per report.
-Results from mock providers validate the harness only; they say nothing about real model quality.
+The default run writes to a new ``eval/results/<experiment-id>/`` directory. Mock rows are
+integration evidence only. ``--estimate-only`` performs local arithmetic and never constructs an LLM.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
+import json
+import os
+import re
+import subprocess
 import tempfile
 import time
-from dataclasses import replace
+import uuid
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from autoanalyst.config import Settings
-from autoanalyst.pipeline import run_pipeline
+from autoanalyst.llm import ConfigError, estimate_cost
+from autoanalyst.pipeline import load_run, run_pipeline
 from autoanalyst.verifier import extract_numbers, number_matches
 
-from .datasets import DATASETS, make_dataset
+from .datasets import DATASETS, Insight
+
+FROZEN_ROOT = Path(__file__).with_name("frozen") / "seed0-v1"
+EXPERIMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MODEL_WARNINGS = {
+    "gpt-5-mini": "OpenAI model documentation marks GPT-5 mini deprecated; confirm availability before a pilot.",
+    "gemini-3.8-flash": "Published introductory rate ends 2026-12-31; recheck current pricing before a pilot.",
+}
 
 
 def narrative_text(nar: dict) -> str:
     parts = [nar.get("summary", "")]
-    for f in nar.get("findings", []):
-        parts += [f.get("headline", ""), f.get("text", "")]
+    for finding in nar.get("findings", []):
+        parts += [finding.get("headline", ""), finding.get("text", "")]
     parts += nar.get("caveats", []) + nar.get("next_steps", [])
     return "\n".join(parts)
 
 
 def covered_insights(text: str, insights) -> set[str]:
+    """Numeric value coverage proxy; it does not verify metric/entity attribution."""
     nums = extract_numbers(text)
     hit = set()
     for ins in insights:
@@ -54,114 +60,435 @@ def jaccard(a: set, b: set) -> float:
     return 1.0 if not a and not b else len(a & b) / len(a | b)
 
 
-def run_condition(dataset: str, provider: str, model: str | None, repair: bool, seed: int, repeat: int,
-                  base: Settings) -> dict:
-    df, insights = make_dataset(dataset, seed)
-    with tempfile.TemporaryDirectory() as tmp:
-        csv = Path(tmp) / f"{dataset}.csv"
-        df.to_csv(csv, index=False)
-        s = replace(base, provider=provider, model=model or "", data_dir=Path(tmp) / "lake",
-                    cache_dir=Path(tmp) / "cache", use_cache=False)
-        t0 = time.perf_counter()
-        run = run_pipeline(csv, s, repair=repair)
-        wall = time.perf_counter() - t0
-    raw, fin = run["raw_verification"], run["verification"]
-    steps = run["steps"]
-    cov = covered_insights(narrative_text(run["narrative"]), insights)
-    return {
-        "dataset": dataset, "provider": provider, "repair": repair, "repeat": repeat,
-        "numbers_checked": fin["total"],
-        "hallucination_rate_raw": raw["unsupported"] / raw["total"] if raw["total"] else 0.0,
-        "hallucination_rate_final": fin["unsupported"] / fin["total"] if fin["total"] else 0.0,
-        "insight_coverage": len(cov) / len(insights),
-        "covered": sorted(cov), "missed": sorted({i.id for i in insights} - cov),
-        "step_success_rate": (sum(1 for x in steps if x["ok"]) / len(steps)) if steps else 0.0,
-        "status": run["status"], "latency_s": round(wall, 3), "cost_usd": run["usage"]["cost_usd"],
-        "tokens": run["usage"]["input_tokens"] + run["usage"]["output_tokens"], "repairs": run["repairs"],
+def create_experiment_dir(output_root: str | Path, experiment_id: str | None = None) -> Path:
+    """Create a unique experiment directory; never reuse or overwrite an existing one."""
+    root = Path(output_root)
+    exp_id = experiment_id or (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8])
+    if not EXPERIMENT_ID_RE.fullmatch(exp_id) or exp_id in {".", ".."}:
+        raise ValueError("experiment id must use 1-64 letters, digits, dots, underscores, or hyphens")
+    target = root / exp_id
+    target.mkdir(parents=True, exist_ok=False)
+    return target
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8", newline="")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def save_attempt(output_dir: str | Path, row: dict) -> Path:
+    """Atomically persist the full attempt log after each run, including failed attempts."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / "results.csv"
+    record = {k: json.dumps(v, sort_keys=True) if isinstance(v, (list, dict)) else v for k, v in row.items()}
+    current = pd.DataFrame([record])
+    if target.exists():
+        previous = pd.read_csv(target)
+        if "attempt_id" in previous and record.get("attempt_id") in set(previous["attempt_id"].dropna()):
+            raise ValueError(f"attempt id already saved: {record.get('attempt_id')}")
+        current = pd.concat([previous, current], ignore_index=True, sort=False)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        current.to_csv(tmp, index=False, lineterminator="\n")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
+
+
+def update_attempt(output_dir: str | Path, row: dict) -> Path:
+    """Replace one already-persisted attempt (for example running -> completed/failed)."""
+    target = Path(output_dir) / "results.csv"
+    if not target.is_file() or not row.get("attempt_id"):
+        raise ValueError("cannot update an attempt that has not been saved")
+    previous = pd.read_csv(target)
+    matches = previous.index[previous["attempt_id"] == row["attempt_id"]].tolist()
+    if len(matches) != 1:
+        raise ValueError(f"expected one saved attempt {row['attempt_id']}, found {len(matches)}")
+    record = {k: json.dumps(v, sort_keys=True) if isinstance(v, (list, dict)) else v for k, v in row.items()}
+    records = previous.to_dict(orient="records")
+    records[matches[0]].update(record)
+    updated = pd.DataFrame(records)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        updated.to_csv(tmp, index=False, lineterminator="\n")
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return target
+
+
+def persist_attempt(output_dir: str | Path, row: dict) -> Path:
+    """Insert an attempt or update its existing running row."""
+    target = Path(output_dir) / "results.csv"
+    if target.exists():
+        previous = pd.read_csv(target)
+        if "attempt_id" in previous and row.get("attempt_id") in set(previous["attempt_id"].dropna()):
+            return update_attempt(output_dir, row)
+    return save_attempt(output_dir, row)
+
+
+def git_revision() -> str | None:
+    root = Path(__file__).resolve().parents[1]
+    try:
+        result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
+                                check=True, text=True, timeout=2)
+        return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _frozen_metadata(dataset: str) -> dict:
+    if dataset not in DATASETS:
+        raise ValueError(f"unknown dataset: {dataset}")
+    manifest = json.loads((FROZEN_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    return manifest["datasets"][dataset]
+
+
+def _frozen_insights(dataset: str) -> list[Insight]:
+    refs = json.loads((FROZEN_ROOT / "references.json").read_text(encoding="utf-8"))
+    return [Insight(item["id"], item["description"], float(item["value"]))
+            for item in refs["datasets"][dataset]["insights"]]
+
+
+def _failure_category(exc: Exception) -> str:
+    message = str(exc).lower()
+    if any(token in message for token in ("daily quota", "perday", "per_day", "quota exhausted")):
+        return "quota_exhausted"
+    if "429" in message or "rate limit" in message:
+        return "rate_limited"
+    if "timeout" in message or "timed out" in message:
+        return "timeout"
+    return "run_error"
+
+
+def run_metrics(run: dict) -> dict:
+    """Flatten verifier counts without conflating ledger grounding and reference accuracy."""
+    result: dict = {"numeric_ground_truth_accuracy": None}
+    for prefix, verification in (("raw", run.get("raw_verification", {})),
+                                 ("final", run.get("verification", {}))):
+        for key in ("total", "grounded", "weak", "unsupported", "ignored", "score"):
+            label = "grounding_score" if key == "score" else key
+            result[f"numeric_{label}_{prefix}"] = verification.get(key)
+        checks = verification.get("semantic_checks", [])
+        for status in ("supported", "contradicted", "uncertain"):
+            result[f"semantic_{status}_{prefix}"] = sum(c.get("status") == status for c in checks)
+        result[f"semantic_checked_{prefix}"] = len(checks)
+        determinate = result[f"semantic_supported_{prefix}"] + result[f"semantic_contradicted_{prefix}"]
+        result[f"semantic_contradiction_rate_{prefix}"] = (
+            result[f"semantic_contradicted_{prefix}"] / determinate if determinate else None
+        )
+        result[f"semantic_uncertainty_rate_{prefix}"] = (
+            result[f"semantic_uncertain_{prefix}"] / len(checks) if checks else None
+        )
+        result[f"hallucination_rate_{prefix}"] = (
+            verification.get("unsupported", 0) / verification["total"]
+            if verification.get("total") else None
+        )
+
+    steps = run.get("steps", [])
+    code_repairs = sum(max(int(s.get("attempts", 1)) - 1, 0) for s in steps)
+    successful_code_repairs = sum(int(s.get("attempts", 1)) > 1 and bool(s.get("ok")) for s in steps)
+    narrative_repairs = int(run.get("repairs", 0) or 0)
+    raw_bad = (run.get("raw_verification", {}).get("unsupported", 0) or 0) > 0
+    final_clean = (run.get("verification", {}).get("unsupported", 0) or 0) == 0
+    successful_narrative_repairs = int(narrative_repairs > 0 and raw_bad and final_clean)
+    repair_attempts = code_repairs + narrative_repairs
+    repair_successes = successful_code_repairs + successful_narrative_repairs
+    result.update({
+        "code_repair_attempts": code_repairs,
+        "narrative_repair_attempts": narrative_repairs,
+        "repair_attempts": repair_attempts,
+        "verified_repair_successes": repair_successes,
+        "verified_repair_success_rate": repair_successes / repair_attempts if repair_attempts else None,
+        "analysis_steps_planned": len(steps),
+        "analysis_steps_succeeded": sum(bool(s.get("ok")) for s in steps),
+        "step_success_rate": (sum(bool(s.get("ok")) for s in steps) / len(steps)) if steps else None,
+    })
+    return result
+
+
+def estimate_experiment_budget(model_ids: dict[str, str], *, dataset_count: int, repeats: int,
+                               repair_conditions: int, input_tokens: int, output_tokens: int,
+                               contingency: float = 0.5) -> dict:
+    """Price-only dry run using the repository's dated price table; this is not an enforced cap."""
+    if min(dataset_count, repeats, repair_conditions) < 1 or min(input_tokens, output_tokens) < 0:
+        raise ValueError("dataset_count, repeats, and repair_conditions must be positive; tokens cannot be negative")
+    if contingency < 0:
+        raise ValueError("contingency cannot be negative")
+    runs = dataset_count * repeats * repair_conditions
+    per_model = {}
+    warnings = []
+    for provider, model in model_ids.items():
+        try:
+            per_run = estimate_cost(model, input_tokens, output_tokens)
+        except ConfigError as exc:
+            raise ValueError(str(exc)) from exc
+        per_model[provider] = {"model_id": model, "runs": runs, "estimated_per_run_usd": per_run,
+                               "estimated_total_usd": round(per_run * runs, 6)}
+        if model in MODEL_WARNINGS:
+            warnings.append({"provider": provider, "model_id": model, "warning": MODEL_WARNINGS[model]})
+    total = sum(item["estimated_total_usd"] for item in per_model.values())
+    return {"assumptions": {"input_tokens_per_run": input_tokens, "output_tokens_per_run": output_tokens,
+                            "contingency_fraction": contingency},
+            "runs_per_model": runs, "per_model": per_model, "estimated_total_usd": round(total, 6),
+            "budget_with_contingency_usd": round(total * (1 + contingency), 6),
+            "enforced_cap": False, "warnings": warnings,
+            "pricing_source": "local autoanalyst.llm.PRICES; verify before a paid run"}
+
+
+def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: int, repeat: int,
+              base: Settings, experiment_id: str, source: Path, run_id: str) -> dict:
+    meta = _frozen_metadata(dataset)
+    row = {
+        "experiment_id": experiment_id, "attempt_id": run_id, "run_id": run_id,
+        "started_at": datetime.now(timezone.utc).isoformat(), "dataset": dataset,
+        "dataset_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "dataset_rows": meta["rows"],
+        "dataset_seed": seed, "provider": provider, "model_id": model_id,
+        "result_class": "mock_integration" if provider.startswith("mock") else "real_model",
+        "repair": repair, "repeat": repeat, "git_revision": git_revision(),
+        "temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
+        "max_step_repairs": base.max_step_repairs, "max_narrative_repairs": base.max_narrative_repairs,
+        "max_cost_usd_per_run": base.max_cost_usd,
     }
+    row.update(run_metrics({}))
+    row.update({"numbers_checked": None, "insight_coverage": None, "covered": [], "missed": [],
+                "status": None, "needs_review": None, "latency_s": None, "input_tokens": None,
+                "output_tokens": None, "cost_usd": None, "failure_type": None,
+                "failure_stage": None, "failure_category": None, "stage_timings": "{}"})
+    return row
+
+
+def run_condition(dataset: str, provider: str, model: str | None, repair: bool, seed: int, repeat: int,
+                  base: Settings, *, experiment_id: str = "offline", output_dir: str | Path | None = None,
+                  on_update=None) -> dict:
+    if seed != 0:
+        raise ValueError("only the frozen seed-0 datasets are supported by this experiment harness")
+    source = FROZEN_ROOT / f"{dataset}.csv"
+    if not source.is_file():
+        raise FileNotFoundError(f"frozen dataset is missing: {source}")
+    settings = Settings(provider=provider, model=model or "").resolved_model
+    identity = f"{experiment_id}|{dataset}|{provider}|{settings}|{repair}|{repeat}|{seed}"
+    run_id = "eval-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+    row = _base_row(dataset, provider, settings, repair, seed, repeat, base, experiment_id, source, run_id)
+    row["status"] = "running"
+    if on_update:
+        on_update(row)
+    insights = _frozen_insights(dataset)
+    context = tempfile.TemporaryDirectory() if output_dir is None else nullcontext(str(Path(output_dir) / "runs" / run_id))
+    started = time.perf_counter()
+    with context as temp:
+        run_root = Path(temp)
+        configured = None
+        try:
+            if output_dir is not None:
+                run_root.mkdir(parents=True, exist_ok=False)
+            data_dir = run_root / "lake"
+            configured = Settings(
+                provider=provider, model=model or "", data_dir=data_dir, cache_dir=run_root / "cache",
+                use_cache=False, sandbox_timeout_s=base.sandbox_timeout_s,
+                sandbox_memory_mb=base.sandbox_memory_mb, max_steps=base.max_steps,
+                max_step_repairs=base.max_step_repairs, max_narrative_repairs=base.max_narrative_repairs,
+                review_threshold=base.review_threshold, max_cost_usd=base.max_cost_usd,
+            )
+            run = run_pipeline(source, configured, repair=repair, run_id=run_id)
+        except Exception as exc:
+            elapsed = time.perf_counter() - started
+            try:
+                failed_run = load_run(configured, run_id) if configured is not None else None
+            except Exception:
+                failed_run = None
+            failed_run = failed_run or {}
+            failure = failed_run.get("failure", {})
+            usage = failure.get("usage", {})
+            row.update({
+                "finished_at": datetime.now(timezone.utc).isoformat(), "status": "failed", "needs_review": None,
+                "latency_s": round(elapsed, 3), "input_tokens": usage.get("input_tokens"),
+                "output_tokens": usage.get("output_tokens"), "cost_usd": usage.get("cost_usd"),
+                "stage_timings": json.dumps(failure.get("stage_timings", {}), sort_keys=True),
+                "failure_type": type(exc).__name__,
+                "failure_stage": failure.get("stage", "pipeline" if configured is not None else "setup"),
+                "failure_category": _failure_category(exc),
+            })
+            if on_update:
+                on_update(row)
+            return row
+
+        wall = time.perf_counter() - started
+        final = run["verification"]
+        covered = covered_insights(narrative_text(run["narrative"]), insights)
+        usage = run.get("usage", {})
+        row.update(run_metrics(run))
+        row.update({
+            "finished_at": datetime.now(timezone.utc).isoformat(), "status": run["status"],
+            "needs_review": bool(run.get("needs_review")), "review_reason_count": len(run.get("review_reasons", [])),
+            "numbers_checked": final.get("total"),
+            "insight_coverage": len(covered) / len(insights) if insights else None,
+            "covered": sorted(covered), "missed": sorted({i.id for i in insights} - covered),
+            "latency_s": round(wall, 3), "input_tokens": usage.get("input_tokens"),
+            "output_tokens": usage.get("output_tokens"), "cost_usd": usage.get("cost_usd"),
+            "llm_calls": usage.get("calls"), "stage_timings": json.dumps(run.get("stage_timings", {}), sort_keys=True),
+            "failure_type": None, "failure_stage": None, "failure_category": None,
+            "repair_attempts_reported": run.get("repairs", 0),
+        })
+        if on_update:
+            on_update(row)
+        return row
 
 
 def summarise(df: pd.DataFrame) -> pd.DataFrame:
-    g = df.groupby(["provider", "repair"])
-    out = g.agg(
-        runs=("dataset", "count"), numbers_checked=("numbers_checked", "mean"),
-        halluc_raw=("hallucination_rate_raw", "mean"), halluc_final=("hallucination_rate_final", "mean"),
-        coverage=("insight_coverage", "mean"), step_success=("step_success_rate", "mean"),
-        needs_review=("status", lambda s: (s == "pending_review").mean()),
-        latency_s=("latency_s", "mean"), cost_usd=("cost_usd", "mean"), repairs=("repairs", "mean"),
+    keys = ["result_class", "provider", "model_id", "repair"]
+    frame = df.copy()
+    frame["review_frequency"] = [
+        float(bool(value)) if status != "failed" and pd.notna(value) else float("nan")
+        for status, value in zip(frame["status"], frame["needs_review"], strict=True)
+    ]
+    grouped = frame.groupby(keys, dropna=False)
+    return grouped.agg(
+        runs=("attempt_id", "count"), failed_runs=("status", lambda s: (s == "failed").sum()),
+        numbers_checked=("numbers_checked", "mean"), halluc_raw=("hallucination_rate_raw", "mean"),
+        halluc_final=("hallucination_rate_final", "mean"), coverage=("insight_coverage", "mean"),
+        step_success=("step_success_rate", "mean"), needs_review=("review_frequency", "mean"),
+        latency_s=("latency_s", "mean"), cost_usd=("cost_usd", "mean"), repairs=("repair_attempts", "mean"),
+        input_tokens=("input_tokens", "mean"), output_tokens=("output_tokens", "mean"),
     ).reset_index()
-    return out
 
 
 def reproducibility(df: pd.DataFrame) -> pd.DataFrame:
     rows = []
-    for (ds, prov, rep), grp in df.groupby(["dataset", "provider", "repair"]):
-        sets = [set(c) for c in grp["covered"]]
-        pairs = list(itertools.combinations(sets, 2))
-        rows.append({"dataset": ds, "provider": prov, "repair": rep,
-                     "reproducibility": sum(jaccard(a, b) for a, b in pairs) / len(pairs) if pairs else float("nan")})
+    successful = df[df["status"].isin({"completed", "pending_review", "approved", "rejected"})]
+    keys = ["dataset", "result_class", "provider", "model_id", "repair"]
+    for values, group in successful.groupby(keys, dropna=False):
+        pairs = list(itertools.combinations([set(c) for c in group["covered"]], 2))
+        rows.append({**dict(zip(keys, values, strict=True)),
+                     "reproducibility": sum(jaccard(a, b) for a, b in pairs) / len(pairs)
+                     if pairs else float("nan")})
     return pd.DataFrame(rows)
 
 
-def to_markdown(summary: pd.DataFrame, repro: pd.DataFrame, per_dataset: pd.DataFrame, manual: dict,
-                providers: list[str], latency: dict) -> str:
+def to_markdown(summary: pd.DataFrame, repro: pd.DataFrame, per_dataset: pd.DataFrame,
+                manual: dict, latency: dict) -> str:
     def md(frame: pd.DataFrame) -> str:
-        return frame.round(3).to_markdown(index=False) if hasattr(frame, "to_markdown") else frame.round(3).to_string(index=False)
+        return frame.round(3).to_markdown(index=False) if not frame.empty else "No successful attempts yet."
 
-    only_mock = all(p.startswith("mock") for p in providers)
-    lines = ["# Evaluation results", ""]
-    if only_mock:
-        lines += ["> **These results come from the offline mock provider. They validate the harness and the verifier "
-                  "(a noisy mock fabricates numbers on purpose); they say nothing about real LLM quality. "
-                  "Re-run with `--providers anthropic,openai` and API keys for essay-grade numbers.**", ""]
-    lines += ["## Aggregate by condition", md(summary), "", "## Coverage by dataset", md(per_dataset), "",
-              "## Reproducibility across repeats (covered-insight Jaccard)", md(repro), "",
-              "## Time versus a manual analysis", "",
-              "Human minutes are NOT measured by this harness: time yourself doing the same analysis by hand "
-              "and pass `--manual-minutes sales=45,churn=40`.", "",
-              "| dataset | human minutes (you supply) | mean pipeline latency (s) | speed-up |", "|---|---|---|---|"]
-    for ds, mins in manual.items():
-        lat = latency[ds]
-        speed = f"{mins * 60 / lat:.0f}x" if mins is not None and lat else "n/a"
-        lines.append(f"| {ds} | {mins if mins is not None else 'n/a'} | {lat:.1f} | {speed} |")
+    lines = ["# Evaluation results", "",
+             "> Mock-provider rows are integration checks only and are grouped separately from real-model rows. "
+             "They are not evidence of real-model accuracy.", "",
+             "> `insight_coverage` is numeric value coverage and does not verify attribution. "
+             "`numeric_ground_truth_accuracy` is left blank until claims are independently adjudicated.", "",
+             "## Aggregate by model and repair setting", md(summary), "",
+             "## Coverage by dataset", md(per_dataset), "",
+             "## Reproducibility (covered-insight Jaccard)", md(repro), "",
+             "## Time versus manual analysis", "",
+             "Human time is not measured by the harness; enter only directly observed active minutes.", "",
+             "| dataset | measured human minutes | mean pipeline latency (s) | speed-up |", "|---|---:|---:|---:|"]
+    for dataset, minutes in manual.items():
+        latency_s = latency.get(dataset)
+        speed = f"{minutes * 60 / latency_s:.1f}x" if minutes is not None and latency_s else "n/a"
+        latency_text = f"{latency_s:.3f}" if latency_s is not None else "n/a"
+        lines.append(f"| {dataset} | {minutes if minutes is not None else 'n/a'} | {latency_text} | {speed} |")
     return "\n".join(lines) + "\n"
+
+
+def _write_summary(out: Path, rows: list[dict], datasets: list[str], manual: dict) -> None:
+    if not rows:
+        return
+    frame = pd.DataFrame(rows)
+    successful = frame[frame["repair"] & (frame["status"] != "failed")]
+    latency = successful.groupby("dataset")["latency_s"].mean().to_dict()
+    per_dataset = frame.groupby(["dataset", "result_class", "provider", "model_id", "repair"], dropna=False)[
+        "insight_coverage"].mean().reset_index()
+    content = to_markdown(summarise(frame), reproducibility(frame), per_dataset,
+                          {ds: manual.get(ds) for ds in datasets}, latency)
+    _atomic_text(out / "results.md", content)
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--datasets", default="sales,churn,healthcare")
     ap.add_argument("--providers", default="mock,mock-noisy")
-    ap.add_argument("--models", default="", help="comma list aligned with --providers (blank = default)")
+    ap.add_argument("--models", default="", help="comma list aligned with --providers (blank = configured default)")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--no-ablation", action="store_true", help="only run with verify-and-repair enabled")
-    ap.add_argument("--manual-minutes", default="", help="e.g. sales=45,churn=40")
-    ap.add_argument("--out", default="eval/results")
+    ap.add_argument("--manual-minutes", default="", help="only directly measured values, e.g. sales=45")
+    ap.add_argument("--out", default="eval/results", help="parent directory for immutable experiment folders")
+    ap.add_argument("--experiment-id", default=None, help="unique folder name; an existing ID is rejected")
+    ap.add_argument("--estimate-only", action="store_true", help="print a price forecast without constructing a model")
+    ap.add_argument("--assumed-input-tokens", type=int, default=20_000)
+    ap.add_argument("--assumed-output-tokens", type=int, default=8_000)
     args = ap.parse_args(argv)
 
     datasets = args.datasets.split(",")
     providers = args.providers.split(",")
-    models = (args.models.split(",") + [""] * len(providers))[: len(providers)]
+    models = (args.models.split(",") + [""] * len(providers))[:len(providers)]
     unknown = set(datasets) - set(DATASETS)
     if unknown:
         raise SystemExit(f"unknown datasets: {unknown}")
-    mins = dict(kv.split("=") for kv in args.manual_minutes.split(",") if "=" in kv)
+    if args.repeats < 1:
+        raise SystemExit("--repeats must be at least 1")
     base = Settings.from_env()
-    rows = []
-    for ds, (prov, mdl), repair, rep in itertools.product(
-            datasets, zip(providers, models, strict=True), [True] if args.no_ablation else [True, False], range(args.repeats)):
-        r = run_condition(ds, prov, mdl or None, repair, seed=0, repeat=rep, base=base)
-        rows.append(r)
-        print(f"{ds:10s} {prov:11s} repair={str(repair):5s} rep={rep} coverage={r['insight_coverage']:.2f} "
-              f"halluc raw/final={r['hallucination_rate_raw']:.2f}/{r['hallucination_rate_final']:.2f} {r['status']}")
-    df = pd.DataFrame(rows)
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    df.drop(columns=["covered", "missed"]).to_csv(out / "results.csv", index=False)
-    per_dataset = df.groupby(["dataset", "provider", "repair"])["insight_coverage"].mean().reset_index()
-    manual = {ds: float(mins[ds]) if ds in mins else None for ds in datasets}
-    latency = df[df.repair].groupby("dataset")["latency_s"].mean().to_dict()
-    (out / "results.md").write_text(
-        to_markdown(summarise(df), reproducibility(df), per_dataset, manual, providers, latency))
+    model_ids = {provider: Settings(provider=provider, model=model).resolved_model
+                 for provider, model in zip(providers, models, strict=True)}
+    repair_conditions = 1 if args.no_ablation else 2
+    if args.estimate_only:
+        forecast = estimate_experiment_budget(
+            {p: m for p, m in model_ids.items() if not p.startswith("mock")},
+            dataset_count=len(datasets), repeats=args.repeats, repair_conditions=repair_conditions,
+            input_tokens=args.assumed_input_tokens, output_tokens=args.assumed_output_tokens,
+        )
+        print(json.dumps(forecast, indent=2))
+        return 0
+
+    manual = {key: float(value) for key, value in
+              (part.split("=", 1) for part in args.manual_minutes.split(",") if "=" in part)}
+    out = create_experiment_dir(args.out, args.experiment_id)
+    created_at = datetime.now(timezone.utc).isoformat()
+    freeze = json.loads((FROZEN_ROOT / "manifest.json").read_text(encoding="utf-8"))
+    experiment = {
+        "experiment_id": out.name, "created_at": created_at, "git_revision": git_revision(),
+        "datasets": {name: freeze["datasets"][name] for name in datasets},
+        "providers_and_models": model_ids, "repeats": args.repeats,
+        "repair_conditions": [True] if args.no_ablation else [True, False],
+        "settings": {"temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
+                     "max_step_repairs": base.max_step_repairs,
+                     "max_narrative_repairs": base.max_narrative_repairs,
+                     "max_cost_usd_per_run": base.max_cost_usd},
+        "manual_minutes": manual,
+    }
+    _atomic_text(out / "experiment.json", json.dumps(experiment, indent=2) + "\n")
+    from .hallucination_eval import DATASET as labeled_cases_path
+    from .hallucination_eval import evaluate as evaluate_labeled_cases
+
+    labeled_cases = json.loads(labeled_cases_path.read_text(encoding="utf-8"))["cases"]
+    benchmark = evaluate_labeled_cases(labeled_cases)
+    _atomic_text(out / "verifier_benchmark.json", json.dumps(benchmark, indent=2) + "\n")
+    rows: list[dict] = []
+    revisions = git_revision()
+
+    def persist_progress(row: dict) -> None:
+        existing = next((idx for idx, item in enumerate(rows) if item["attempt_id"] == row["attempt_id"]), None)
+        if existing is None:
+            rows.append(row.copy())
+        else:
+            rows[existing] = row.copy()
+        persist_attempt(out, row)
+        _write_summary(out, rows, datasets, manual)
+
+    for dataset, provider, model, repair, repeat in itertools.product(
+            datasets, providers, models, [True] if args.no_ablation else [True, False], range(args.repeats)):
+        row = run_condition(dataset, provider, model or None, repair, 0, repeat, base,
+                            experiment_id=out.name, output_dir=out, on_update=persist_progress)
+        row["git_revision"] = revisions
+        coverage = row.get("insight_coverage")
+        coverage_text = f"{coverage:.2f}" if coverage is not None else "n/a"
+        print(f"{dataset:10s} {provider:11s} repair={str(repair):5s} rep={repeat} "
+              f"coverage={coverage_text} status={row['status']}")
+
     print(f"\nWrote {out / 'results.csv'} and {out / 'results.md'}")
     return 0
 
