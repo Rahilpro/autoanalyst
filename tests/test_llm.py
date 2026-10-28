@@ -7,6 +7,7 @@ from autoanalyst.config import Settings
 from autoanalyst.llm import (
     AnthropicLLM,
     BaseLLM,
+    ConfigError,
     LLMFormatError,
     LLMResponse,
     complete_json,
@@ -42,6 +43,24 @@ def test_retry_then_success_and_cost_tracking(tmp_path, monkeypatch):
     assert llm.calls == 3 and r.cost_usd > 0
     assert r.cost_usd == pytest.approx(estimate_cost("claude-sonnet-5-5", 1000, 500))
     assert llm.totals()["calls"] == 1 and llm.totals()["input_tokens"] == 1000
+
+
+def test_unknown_model_pricing_is_rejected_before_provider_call(tmp_path):
+    class Unpriced(BaseLLM):
+        name = "openai"
+
+        def __init__(self):
+            super().__init__("unlisted-model", Settings(cache_dir=tmp_path, use_cache=False))
+            self.calls = 0
+
+        def _call(self, system, user, max_tokens, temperature):
+            self.calls += 1
+            return LLMResponse("{}", 1, 1)
+
+    llm = Unpriced()
+    with pytest.raises(ConfigError, match="cost estimate"):
+        llm.complete("system", "user")
+    assert llm.calls == 0
 
 
 def test_gives_up_after_three_failures(tmp_path, monkeypatch):

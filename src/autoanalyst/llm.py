@@ -28,6 +28,8 @@ PRICES: dict[str, tuple[float, float]] = {
     "gemini-3.6-flash": (0.75, 3.75),
     "gemini-3.5-flash": (1.50, 9.0),
 }
+FREE_MODELS = {"mock-analyst-1", "mock-noisy-1"}
+PRICED_PROVIDERS = {"anthropic", "openai", "gemini"}
 KEY_ENV = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("OPENAI_API_KEY",),
            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY")}
 TIMEOUT_S = 120
@@ -57,7 +59,12 @@ class LLMResponse:
 
 
 def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
-    pin, pout = PRICES.get(model, (0.0, 0.0))
+    if model in FREE_MODELS:
+        return 0.0
+    try:
+        pin, pout = PRICES[model]
+    except KeyError as exc:
+        raise ConfigError(f"No cost estimate configured for model '{model}'") from exc
     return (tokens_in * pin + tokens_out * pout) / 1_000_000
 
 
@@ -141,6 +148,8 @@ class BaseLLM:
     def complete(
         self, system: str, user: str, *, stage: str = "llm", max_tokens: int = 4000, temperature: float = 0.0
     ) -> LLMResponse:
+        if self.name in PRICED_PROVIDERS and self.model not in PRICES:
+            raise ConfigError(f"No cost estimate configured for model '{self.model}'")
         key = hashlib.sha256(
             json.dumps([self.name, self.model, system, user, max_tokens, temperature]).encode()
         ).hexdigest()
@@ -163,7 +172,12 @@ class BaseLLM:
                 resp = self._call(system, user, max_tokens, temperature)
                 resp.latency_s = time.perf_counter() - t0
                 resp.model = self.model
-                resp.cost_usd = estimate_cost(self.model, resp.input_tokens, resp.output_tokens)
+                try:
+                    resp.cost_usd = estimate_cost(self.model, resp.input_tokens, resp.output_tokens)
+                except ConfigError:
+                    if self.name in PRICED_PROVIDERS:
+                        raise
+                    resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
                 break
             except Exception as exc:
                 last_exc = exc
