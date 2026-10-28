@@ -609,6 +609,7 @@ class GeminiLLM(BaseLLM):
             "system_instruction": system,
             "max_output_tokens": max_tokens * 3,  # thinking tokens count against this budget
             "response_mime_type": "application/json",
+            "automatic_continuation": False,
         }
         if self.model != "gemini-3.6-flash":
             generation_config["temperature"] = temperature
@@ -657,7 +658,15 @@ def gemini_free_tier_connectivity_probe(
             ),
         )
         request_started = time.perf_counter()
-        generation_config = {"max_output_tokens": 16}
+        # Keep a small but usable output budget and reduce reasoning overhead.
+        # The SDK otherwise follows continuation tokens automatically.
+        generation_config = {
+            "max_output_tokens": 128,
+            "automatic_continuation": False,
+            "thinking_config": types.ThinkingConfig(
+                thinking_level="minimal" if model == "gemini-3.6-flash" else "low"
+            ),
+        }
         if model == "gemini-3.8-flash":
             generation_config["temperature"] = 0.0
         response = client.models.generate_content(
@@ -668,23 +677,56 @@ def gemini_free_tier_connectivity_probe(
         latency = time.perf_counter() - request_started
         usage = getattr(response, "usage_metadata", None)
         input_tokens = getattr(usage, "prompt_token_count", None) if usage else None
-        output_tokens = None
-        if usage is not None:
-            candidate_tokens = getattr(usage, "candidates_token_count", None)
-            thinking_tokens = getattr(usage, "thoughts_token_count", 0) or 0
-            if candidate_tokens is not None:
-                output_tokens = candidate_tokens + thinking_tokens
+        candidate_tokens = getattr(usage, "candidates_token_count", None) if usage else None
+        thoughts_tokens = getattr(usage, "thoughts_token_count", None) if usage else None
+        output_tokens = (candidate_tokens or 0) + (thoughts_tokens or 0) if (
+            candidate_tokens is not None or thoughts_tokens is not None
+        ) else None
         returned_model = (getattr(response, "model_version", None) or
                           getattr(response, "model", None))
-        if not getattr(response, "text", None):
-            return {"status": "failed", "failure_kind": "empty_response", "requested_model": model,
-                    "returned_model": returned_model,
-                    "input_tokens": input_tokens, "output_tokens": output_tokens,
-                    "latency_seconds": round(latency, 3), "http_status": None}
+        candidates = getattr(response, "candidates", None) or []
+        candidate_count = len(candidates)
+
+        def enum_label(value):
+            if value is None:
+                return None
+            label = getattr(value, "name", None) or (value if isinstance(value, str) else None)
+            if not isinstance(label, str):
+                return "OTHER"
+            label = label.rsplit(".", 1)[-1].upper()
+            return label if label.replace("_", "").isalnum() else "OTHER"
+
+        finish_reason = enum_label(getattr(candidates[0], "finish_reason", None)) if candidates else None
+        prompt_feedback = getattr(response, "prompt_feedback", None)
+        prompt_block_reason = enum_label(getattr(prompt_feedback, "block_reason", None)) if prompt_feedback else None
+        response_text = getattr(response, "text", None)
+        diagnostics = {
+            "candidate_count": candidate_count,
+            "finish_reason": finish_reason,
+            "prompt_block_reason": prompt_block_reason,
+            "thoughts_tokens": thoughts_tokens,
+            "max_output_tokens": generation_config["max_output_tokens"],
+            "thinking_level": "minimal" if model == "gemini-3.6-flash" else "low",
+        }
+        if not response_text:
+            if prompt_block_reason:
+                failure_kind = "prompt_blocked"
+            elif candidate_count == 0:
+                failure_kind = "empty_candidates"
+            elif finish_reason == "MAX_TOKENS":
+                failure_kind = "max_tokens"
+            elif finish_reason in {"SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT"}:
+                failure_kind = "safety_blocked"
+            else:
+                failure_kind = "empty_response"
+            return {"status": "failed", "failure_kind": failure_kind, "requested_model": model,
+                    "returned_model": returned_model, "input_tokens": input_tokens,
+                    "output_tokens": output_tokens, "latency_seconds": round(latency, 3),
+                    "http_status": None, **diagnostics}
         return {"status": "success", "failure_kind": None, "requested_model": model,
-                "returned_model": returned_model,
-                "input_tokens": input_tokens, "output_tokens": output_tokens,
-                "latency_seconds": round(latency, 3), "http_status": None}
+                "returned_model": returned_model, "input_tokens": input_tokens,
+                "output_tokens": output_tokens, "latency_seconds": round(latency, 3),
+                "http_status": None, **diagnostics}
     except Exception as exc:
         message = str(exc).lower()
         status_code = next((getattr(exc, attr, None) for attr in ("status_code", "http_status", "code")
@@ -720,7 +762,10 @@ def gemini_free_tier_connectivity_probe(
                 "returned_model": None,
                 "input_tokens": None, "output_tokens": None,
                 "latency_seconds": round(latency, 3) if latency is not None else None,
-                "http_status": status_code}
+                "http_status": status_code, "candidate_count": None,
+                "finish_reason": None, "prompt_block_reason": None,
+                "thoughts_tokens": None, "max_output_tokens": 128,
+                "thinking_level": "minimal" if model == "gemini-3.6-flash" else "low"}
 
 
 def _require_key(provider: str) -> None:

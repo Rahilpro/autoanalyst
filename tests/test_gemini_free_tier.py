@@ -423,6 +423,89 @@ def test_gemini_free_probe_makes_exactly_one_small_sanitized_request(monkeypatch
     assert "private response text" not in str(result)
 
 
+@pytest.mark.parametrize(("response", "expected_kind", "finish", "block"), [
+    ("no_candidates", "empty_candidates", None, None),
+    ("empty_text", "empty_response", "STOP", None),
+    ("max_tokens", "max_tokens", "MAX_TOKENS", None),
+    ("safety", "safety_blocked", "SAFETY", None),
+    ("prompt_block", "prompt_blocked", None, "SAFETY"),
+])
+def test_gemini_free_probe_classifies_empty_responses_without_retry(
+    monkeypatch, response, expected_kind, finish, block,
+):
+    import types
+
+    from google import genai
+
+    seen = {"calls": 0}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            seen["calls"] += 1
+            seen["request"] = kwargs
+            usage = types.SimpleNamespace(prompt_token_count=8, candidates_token_count=0,
+                                          thoughts_token_count=9)
+            candidate = types.SimpleNamespace(finish_reason=finish) if response != "no_candidates" else None
+            feedback = types.SimpleNamespace(block_reason=block) if block else None
+            return types.SimpleNamespace(
+                text="" if response != "no_candidates" else None,
+                candidates=[] if response == "no_candidates" else [candidate],
+                prompt_feedback=feedback, usage_metadata=usage,
+                model_version="gemini-3.6-flash",
+            )
+
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: types.SimpleNamespace(models=Models()))
+    monkeypatch.setenv("GEMINI_API_KEY", "sensitive-test-key")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    result = gemini_free_tier_connectivity_probe(
+        confirm_project_free_tier=True, confirm_key_association=True,
+        confirm_model_free_tier=True, model="gemini-3.6-flash",
+    )
+    assert seen["calls"] == 1
+    assert result["status"] == "failed"
+    assert result["failure_kind"] == expected_kind
+    assert result["candidate_count"] == (0 if response == "no_candidates" else 1)
+    assert result["finish_reason"] == finish
+    assert result["prompt_block_reason"] == block
+    assert result["thoughts_tokens"] == 9
+    assert result["output_tokens"] == 9
+    assert result["max_output_tokens"] == 128
+    assert "sensitive-test-key" not in str(result)
+    assert "READY" not in str(result)
+
+
+def test_gemini_free_probe_disables_sdk_continuation_and_records_missing_usage(monkeypatch):
+    import types
+
+    from google import genai
+
+    seen = {"calls": 0}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            seen["calls"] += 1
+            seen["config"] = kwargs["config"].model_dump(exclude_none=True)
+            return types.SimpleNamespace(
+                text=None, candidates=[], prompt_feedback=None, usage_metadata=None,
+                model_version="gemini-3.6-flash",
+            )
+
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: types.SimpleNamespace(models=Models()))
+    monkeypatch.setenv("GEMINI_API_KEY", "sensitive-test-key")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    result = gemini_free_tier_connectivity_probe(
+        confirm_project_free_tier=True, confirm_key_association=True,
+        confirm_model_free_tier=True, model="gemini-3.6-flash",
+    )
+    assert seen["calls"] == 1
+    assert seen["config"]["automatic_continuation"] is False
+    assert seen["config"]["max_output_tokens"] == 128
+    assert seen["config"]["thinking_config"]["thinking_level"] == "MINIMAL"
+    assert result["input_tokens"] is None
+    assert result["output_tokens"] is None
+    assert result["thoughts_tokens"] is None
+
+
 @pytest.mark.parametrize(("code", "message", "error_type", "failure_kind"), [
     (400, "bad request payload", "ProviderError", "invalid_request"),
     (401, "unauthorized", "ProviderError", "authentication_or_permission"),

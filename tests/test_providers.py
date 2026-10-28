@@ -71,6 +71,7 @@ def test_gemini_adapter_counts_thinking_tokens_and_sets_json_mode(tmp_path, monk
     assert seen["model"] == "gemini-3.8-flash" and seen["contents"] == "USER"
     assert cfg.system_instruction == "SYS" and cfg.response_mime_type == "application/json"
     assert cfg.max_output_tokens == 300
+    assert cfg.automatic_continuation is False
     assert seen["client_kwargs"]["http_options"].retry_options.attempts == 1
     assert (r.input_tokens, r.output_tokens) == (10, 25)  # thinking tokens are billed as output
 
@@ -91,6 +92,7 @@ def test_gemini_36_adapter_omits_deprecated_temperature_parameter(tmp_path, monk
     config = seen["config"].model_dump(exclude_none=True)
     assert seen["model"] == "gemini-3.6-flash"
     assert "temperature" not in config
+    assert config["automatic_continuation"] is False
     assert result.input_tokens == 8 and result.output_tokens == 12
 
 
