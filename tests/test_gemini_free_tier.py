@@ -300,7 +300,7 @@ def test_gemini_free_probe_makes_exactly_one_small_sanitized_request(monkeypatch
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     result = gemini_free_tier_connectivity_probe(
-        confirm_project_free_tier=True, confirm_key_association=True,
+        confirm_project_free_tier=True, confirm_key_association=True, confirm_model_free_tier=True,
     )
     assert seen["calls"] == 1
     assert seen["request"]["model"] == "gemini-3.8-flash"
@@ -324,6 +324,7 @@ def test_gemini_free_probe_makes_exactly_one_small_sanitized_request(monkeypatch
     (429, "RESOURCE_EXHAUSTED quota exceeded", "ProviderError", "quota_or_rate_limit"),
     (500, "internal error", "ProviderError", "provider_unavailable"),
     (503, "temporarily unavailable", "ProviderError", "provider_unavailable"),
+    (504, "gateway timeout", "ProviderError", "request_timeout"),
     (None, "connection failed", "ConnectionError", "network_failure"),
     (None, "request timed out", "TimeoutError", "request_timeout"),
 ])
@@ -349,7 +350,7 @@ def test_gemini_free_probe_stops_after_one_sanitized_provider_failure(
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     result = gemini_free_tier_connectivity_probe(
-        confirm_project_free_tier=True, confirm_key_association=True,
+        confirm_project_free_tier=True, confirm_key_association=True, confirm_model_free_tier=True,
     )
     assert seen["calls"] == 1
     assert result["status"] == "failed"
@@ -366,7 +367,7 @@ def test_gemini_free_probe_requires_both_operator_confirmations_without_request(
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
     with pytest.raises(ConfigError, match="confirm the non-billing Free Tier project"):
         gemini_free_tier_connectivity_probe(
-            confirm_project_free_tier=False, confirm_key_association=True,
+            confirm_project_free_tier=False, confirm_key_association=True, confirm_model_free_tier=True,
         )
     assert seen["calls"] == 0 and "client_created" not in seen
 
@@ -380,7 +381,7 @@ def test_gemini_free_probe_rejects_ambiguous_keys_without_request(monkeypatch):
     monkeypatch.setenv("GOOGLE_API_KEY", "different-secret")
     with pytest.raises(ConfigError, match="ambiguous project selection"):
         gemini_free_tier_connectivity_probe(
-            confirm_project_free_tier=True, confirm_key_association=True,
+            confirm_project_free_tier=True, confirm_key_association=True, confirm_model_free_tier=True,
         )
     assert seen["client_created"] is False
 
@@ -393,6 +394,8 @@ def test_gemini_free_probe_cli_requires_and_echoes_only_sanitized_result(monkeyp
     def fake_probe(**kwargs):
         if not (kwargs["confirm_project_free_tier"] and kwargs["confirm_key_association"]):
             raise ConfigError("confirm the non-billing Free Tier project and API key association")
+        if kwargs["model"] == "gemini-3.6-flash" and not kwargs["confirm_model_free_tier"]:
+            raise ConfigError("confirm Gemini 3.6 Flash is listed as Free Tier for this project")
         seen.update(kwargs)
         return {"status": "failed", "failure_kind": "quota_exhausted", "returned_model": None,
                 "input_tokens": None, "output_tokens": None, "latency_seconds": 0.01}
@@ -403,5 +406,74 @@ def test_gemini_free_probe_cli_requires_and_echoes_only_sanitized_result(monkeyp
     assert seen == {}
     assert main(["gemini-free-probe", "--confirm-free-tier-project",
                  "--confirm-key-project-association"]) == 1
-    assert seen == {"confirm_project_free_tier": True, "confirm_key_association": True}
+    assert seen == {"confirm_project_free_tier": True, "confirm_key_association": True,
+                    "confirm_model_free_tier": False, "model": "gemini-3.8-flash"}
     assert "quota_exhausted" in capsys.readouterr().out
+    assert main(["gemini-free-probe", "--model", "gemini-3.6-flash",
+                 "--confirm-free-tier-project", "--confirm-key-project-association"]) == 1
+    assert "confirm Gemini 3.6 Flash is listed" in capsys.readouterr().err
+    assert main(["gemini-free-probe", "--model", "gemini-3.6-flash",
+                 "--confirm-free-tier-project", "--confirm-key-project-association",
+                 "--confirm-model-free-tier"]) == 1
+    assert seen["model"] == "gemini-3.6-flash"
+    capsys.readouterr()
+
+
+def test_gemini_36_free_probe_sends_exact_model_without_changing_38_default(monkeypatch):
+    import types
+
+    from google import genai
+
+    seen = {"calls": 0}
+
+    class Models:
+        def generate_content(self, **kwargs):
+            seen["calls"] += 1
+            seen["request"] = kwargs
+            usage = types.SimpleNamespace(prompt_token_count=8, candidates_token_count=2,
+                                          thoughts_token_count=0)
+            return types.SimpleNamespace(text="READY", usage_metadata=usage,
+                                         model_version="gemini-3.6-flash")
+
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: types.SimpleNamespace(models=Models()))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    result = gemini_free_tier_connectivity_probe(
+        confirm_project_free_tier=True, confirm_key_association=True,
+        confirm_model_free_tier=True, model="gemini-3.6-flash",
+    )
+    config = seen["request"]["config"].model_dump(exclude_none=True)
+    assert seen["calls"] == 1
+    assert seen["request"]["model"] == "gemini-3.6-flash"
+    assert "temperature" not in config
+    assert result["requested_model"] == "gemini-3.6-flash"
+    assert result["returned_model"] == "gemini-3.6-flash"
+    assert result["status"] == "success"
+
+
+def test_gemini_free_probe_rejects_unapproved_model_without_request(monkeypatch):
+    from google import genai
+
+    seen = {"client_created": False}
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: seen.update(client_created=True))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    with pytest.raises(ConfigError, match="not an explicitly allowed Free Tier probe model"):
+        gemini_free_tier_connectivity_probe(
+            confirm_project_free_tier=True, confirm_key_association=True,
+            confirm_model_free_tier=True, model="gemini-3.7-flash",
+        )
+    assert seen["client_created"] is False
+
+
+def test_gemini_36_probe_requires_model_specific_free_tier_confirmation(monkeypatch):
+    from google import genai
+
+    seen = {"client_created": False}
+    monkeypatch.setattr(genai, "Client", lambda **_kwargs: seen.update(client_created=True))
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    with pytest.raises(ConfigError, match="confirm Gemini 3.6 Flash is listed"):
+        gemini_free_tier_connectivity_probe(
+            confirm_project_free_tier=True, confirm_key_association=True,
+            model="gemini-3.6-flash",
+        )
+    assert seen["client_created"] is False

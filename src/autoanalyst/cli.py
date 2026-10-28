@@ -97,6 +97,8 @@ def cmd_gemini_free_probe(args) -> int:
     result = gemini_free_tier_connectivity_probe(
         confirm_project_free_tier=args.confirm_free_tier_project,
         confirm_key_association=args.confirm_key_project_association,
+        confirm_model_free_tier=args.confirm_model_free_tier,
+        model=args.model,
     )
     print(json.dumps(result, indent=2))
     return 0 if result["status"] == "success" else 1
@@ -140,12 +142,17 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_check)
 
     p = sub.add_parser(
-        "gemini-free-probe", help="one no-retry Gemini 3.8 Flash request after Free Tier project confirmation"
+        "gemini-free-probe", help="one no-retry Gemini Free Tier request after explicit project/model confirmation"
     )
+    p.add_argument("--model", default="gemini-3.8-flash",
+                   choices=("gemini-3.8-flash", "gemini-3.6-flash"),
+                   help="exact probe model; defaults to gemini-3.8-flash")
     p.add_argument("--confirm-free-tier-project", action="store_true",
                    help="confirm this project has billing disabled and is on Gemini Free Tier")
     p.add_argument("--confirm-key-project-association", action="store_true",
                    help="confirm the active Gemini API key belongs to that non-billing project")
+    p.add_argument("--confirm-model-free-tier", action="store_true",
+                   help="confirm the selected model is listed as Free Tier for this project")
     p.set_defaults(fn=cmd_gemini_free_probe)
 
     p = sub.add_parser("serve", help="start the REST API")

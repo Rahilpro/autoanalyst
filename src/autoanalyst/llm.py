@@ -37,6 +37,7 @@ PRICES: dict[str, tuple[float, float]] = {
 FREE_MODELS = {"mock-analyst-1", "mock-noisy-1"}
 GEMINI_FREE_TIER_MODELS = {"gemini-3.8-flash"}
 GEMINI_FREE_TIER_PRICES = {"gemini-3.8-flash": (0.0, 0.0)}
+GEMINI_FREE_TIER_PROBE_MODELS = {"gemini-3.8-flash", "gemini-3.6-flash"}
 PRICED_PROVIDERS = {"anthropic", "openai", "gemini"}
 KEY_ENV = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("OPENAI_API_KEY",),
            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY")}
@@ -621,12 +622,17 @@ class GeminiLLM(BaseLLM):
 
 def gemini_free_tier_connectivity_probe(
     *, confirm_project_free_tier: bool, confirm_key_association: bool,
+    confirm_model_free_tier: bool = False, model: str = "gemini-3.8-flash",
 ) -> dict:
     """Make one tiny, no-retry Gemini request after explicit operator Free Tier confirmation."""
+    if model not in GEMINI_FREE_TIER_PROBE_MODELS:
+        raise ConfigError(f"model '{model}' is not an explicitly allowed Free Tier probe model")
     if not (confirm_project_free_tier and confirm_key_association):
         raise ConfigError(
             "confirm the non-billing Free Tier project and that the active API key belongs to that project"
         )
+    if model == "gemini-3.6-flash" and not confirm_model_free_tier:
+        raise ConfigError("confirm Gemini 3.6 Flash is listed as Free Tier for this project")
     _require_key("gemini")
     keys = [os.environ[name] for name in KEY_ENV["gemini"] if os.environ.get(name)]
     if len(set(keys)) > 1:
@@ -646,12 +652,13 @@ def gemini_free_tier_connectivity_probe(
             ),
         )
         request_started = time.perf_counter()
+        generation_config = {"max_output_tokens": 16}
+        if model == "gemini-3.8-flash":
+            generation_config["temperature"] = 0.0
         response = client.models.generate_content(
-            model="gemini-3.8-flash",
+            model=model,
             contents="Reply with the single word READY.",
-            config=types.GenerateContentConfig(
-                temperature=0.0, max_output_tokens=16,
-            ),
+            config=types.GenerateContentConfig(**generation_config),
         )
         latency = time.perf_counter() - request_started
         usage = getattr(response, "usage_metadata", None)
@@ -665,10 +672,12 @@ def gemini_free_tier_connectivity_probe(
         returned_model = (getattr(response, "model_version", None) or
                           getattr(response, "model", None))
         if not getattr(response, "text", None):
-            return {"status": "failed", "failure_kind": "empty_response", "returned_model": returned_model,
+            return {"status": "failed", "failure_kind": "empty_response", "requested_model": model,
+                    "returned_model": returned_model,
                     "input_tokens": input_tokens, "output_tokens": output_tokens,
                     "latency_seconds": round(latency, 3), "http_status": None}
-        return {"status": "success", "failure_kind": None, "returned_model": returned_model,
+        return {"status": "success", "failure_kind": None, "requested_model": model,
+                "returned_model": returned_model,
                 "input_tokens": input_tokens, "output_tokens": output_tokens,
                 "latency_seconds": round(latency, 3), "http_status": None}
     except Exception as exc:
@@ -702,7 +711,8 @@ def gemini_free_tier_connectivity_probe(
         else:
             failure_kind = "unexpected_error"
         latency = time.perf_counter() - request_started if request_started is not None else None
-        return {"status": "failed", "failure_kind": failure_kind, "returned_model": None,
+        return {"status": "failed", "failure_kind": failure_kind, "requested_model": model,
+                "returned_model": None,
                 "input_tokens": None, "output_tokens": None,
                 "latency_seconds": round(latency, 3) if latency is not None else None,
                 "http_status": status_code}
