@@ -10,7 +10,10 @@ import pandas as pd
 
 from .facts import FactLedger
 
-PII_NAME = re.compile(r"(name|email|e_mail|phone|mobile|ssn|social|address|passport|dob|birth|ip_addr)", re.I)
+PII_NAME = re.compile(
+    r"(name|email|e_mail|phone|mobile|ssn|social|address|passport|dob|birth|ip_addr|(?:^|_)(?:id|identifier)(?:_|$))",
+    re.I,
+)
 EMAIL_VAL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 SLASH_DATE = re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}")

@@ -44,6 +44,10 @@ class Settings:
     max_narrative_repairs: int = 1
     review_threshold: float = 0.95  # verification score below this routes the run to a human
     max_cost_usd: float = 1.0  # hard stop: a single run may not spend more than this on LLM calls
+    experiment_budget_path: Path | None = None
+    experiment_budget_usd: float | None = None
+    experiment_max_api_attempts: int | None = None
+    experiment_input_token_floor: int = 20_000
 
     @property
     def db_path(self) -> Path:

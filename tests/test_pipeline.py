@@ -30,6 +30,27 @@ def test_pii_never_reaches_the_llm(sales_csv, settings):
     assert not any("customer_email" in p and "redacted_pii" not in p for p in llm.prompts)
 
 
+def test_sensitive_identifiers_are_not_available_to_analysis_code(tmp_path, settings):
+    from dataclasses import replace
+
+    import pandas as pd
+
+    secret_id = "patient-secret-991"
+    path = tmp_path / "patient.csv"
+    pd.DataFrame({"patient_id": [secret_id] * 30, "patient_email": ["person@example.test"] * 30,
+                  "outcome": list(range(30))}).to_csv(path, index=False)
+    plan = {"steps": [{"title": "extract id", "rationale": "", "code":
+                       "RESULT={'id': df['patient_id'].iloc[0]}"}]}
+    llm = ScriptedLLM({"plan": plan, "narrate": {"summary": "Summary.", "findings": [],
+                        "caveats": [], "next_steps": []}}, replace(settings, max_step_repairs=0))
+
+    run = run_pipeline(path, replace(settings, max_step_repairs=0), llm=llm)
+
+    assert not run["steps"][0]["ok"]
+    assert secret_id not in "\n".join(llm.prompts)
+    assert secret_id not in json.dumps(run["facts"])
+
+
 def test_noisy_model_is_caught_and_repaired(sales_csv, settings):
     from dataclasses import replace
     run = run_pipeline(sales_csv, replace(settings, provider="mock-noisy"))

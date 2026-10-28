@@ -91,8 +91,7 @@ def run_code(code: str, dataset_path: str | Path, *, timeout_s: int = 20, memory
     if MARKER not in out:
         if proc.returncode in (-24, -9):
             return SandboxResult(False, error="CPU/memory limit exceeded", duration_s=dur)
-        tail = (proc.stderr or "").strip().splitlines()[-1:] or ["no output"]
-        return SandboxResult(False, error=f"sandbox process failed (exit {proc.returncode}): {tail[0][:300]}",
+        return SandboxResult(False, error=f"sandbox process failed (exit {proc.returncode}; details redacted)",
                              duration_s=dur)
     data = json.loads(out.rsplit(MARKER, 1)[1].strip().splitlines()[0])
     if not data.get("ok"):

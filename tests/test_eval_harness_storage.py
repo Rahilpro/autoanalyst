@@ -63,7 +63,9 @@ def test_attempt_rows_are_saved_incrementally_including_failures(tmp_path):
 def test_running_attempt_is_updated_after_failure_without_losing_prior_attempt(tmp_path, monkeypatch):
     out = create_experiment_dir(tmp_path, "exp-running")
     persist_attempt(out, {"attempt_id": "prior", "status": "completed"})
-    base = Settings(provider="mock", data_dir=tmp_path / "lake", cache_dir=tmp_path / "cache", use_cache=False)
+    base = Settings(provider="mock", data_dir=tmp_path / "lake", cache_dir=tmp_path / "cache", use_cache=False,
+                    experiment_budget_path=out / "budget.json", experiment_budget_usd=1.0,
+                    experiment_max_api_attempts=10)
 
     def fail_pipeline(*args, **kwargs):
         assert "running" in pd.read_csv(out / "results.csv")["status"].tolist()
@@ -117,7 +119,9 @@ def test_run_metrics_keep_numeric_and_semantic_results_separate():
 
 
 def test_run_condition_records_identity_settings_tokens_and_failure_safely(monkeypatch, tmp_path):
-    base = Settings(provider="mock", data_dir=tmp_path / "lake", cache_dir=tmp_path / "cache", use_cache=False)
+    base = Settings(provider="mock", data_dir=tmp_path / "lake", cache_dir=tmp_path / "cache", use_cache=False,
+                    experiment_budget_path=tmp_path / "out" / "budget.json", experiment_budget_usd=1.0,
+                    experiment_max_api_attempts=10)
 
     def fake_pipeline(path, settings, *, repair, run_id):
         return {

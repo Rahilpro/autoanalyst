@@ -29,6 +29,20 @@ def test_pii_columns_are_redacted_from_prompt_view():
     assert "email" not in ledger.to_prompt() and "contact" not in ledger.to_prompt()
 
 
+def test_customer_and_patient_identifier_columns_are_redacted():
+    df = pd.DataFrame({"customer_id": ["cust-001", "cust-002"], "patient_id": [90817, 90818],
+                       "revenue": [12.0, 15.0]})
+    prof = profile(df)
+    ledger = FactLedger()
+    profile_facts(prof, ledger)
+    view = prompt_profile(prof)
+
+    assert all(c["pii_suspected"] for c in prof["columns"][:2])
+    assert all(c == {"name": name, "kind": "redacted_pii"}
+               for c, name in zip(view["columns"][:2], ("customer_id", "patient_id"), strict=True))
+    assert "cust-001" not in ledger.to_prompt() and "90817" not in ledger.to_prompt()
+
+
 def test_profile_finds_strong_correlation_and_outliers():
     rng = np.random.default_rng(0)
     x = rng.normal(size=300)

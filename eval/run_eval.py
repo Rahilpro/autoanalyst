@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import math
 import os
 import re
 import subprocess
@@ -17,13 +18,14 @@ import tempfile
 import time
 import uuid
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from autoanalyst.config import Settings
-from autoanalyst.llm import ConfigError, estimate_cost
+from autoanalyst.llm import PRICED_PROVIDERS, PRICES, ConfigError, ExperimentBudget, estimate_cost
 from autoanalyst.pipeline import load_run, run_pipeline
 from autoanalyst.verifier import extract_numbers, number_matches
 
@@ -35,6 +37,61 @@ MODEL_WARNINGS = {
     "gpt-5-mini": "OpenAI model documentation marks GPT-5 mini deprecated; confirm availability before a pilot.",
     "gemini-3.8-flash": "Published introductory rate ends 2026-12-31; recheck current pricing before a pilot.",
 }
+PILOT_BLOCKED_MODELS = {"gpt-5-mini"}
+PRICE_VALID_THROUGH = {"gemini-3.8-flash": date(2026, 12, 31)}
+
+
+def validate_pilot_manifest(path: str | Path) -> dict:
+    """Offline validation only: bind proposed settings to the frozen input and known prices."""
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if manifest.get("executed") is not False:
+        raise ValueError("pilot manifest must remain marked executed=false")
+    if manifest.get("repeat_count_per_model") != 1 or manifest.get("concurrency") != 1:
+        raise ValueError("pilot must specify one repeat per model and concurrency=1")
+    if not isinstance(manifest.get("repair_enabled"), bool):
+        raise ValueError("pilot manifest must explicitly set repair_enabled")
+    if (not isinstance(manifest.get("budget_usd"), (int, float)) or
+            not math.isfinite(manifest["budget_usd"]) or manifest["budget_usd"] <= 0):
+        raise ValueError("pilot manifest needs a positive experiment budget")
+    if not isinstance(manifest.get("max_api_attempts"), int) or manifest["max_api_attempts"] < 1:
+        raise ValueError("pilot manifest needs a positive maximum API attempt count")
+
+    data = manifest.get("dataset", {})
+    name = data.get("name")
+    metadata = _frozen_metadata(name)
+    source = FROZEN_ROOT / metadata["file"]
+    if data.get("seed") != 0 or data.get("sha256") != metadata["sha256"]:
+        raise ValueError("pilot dataset SHA-256 or seed does not match the frozen reference")
+    if hashlib.sha256(source.read_bytes()).hexdigest() != data["sha256"]:
+        raise ValueError("pilot dataset SHA-256 does not match the frozen file")
+
+    providers = set()
+    for candidate in manifest.get("models", []):
+        provider, model_id = candidate.get("provider"), candidate.get("model_id")
+        if provider not in PRICED_PROVIDERS or provider in providers:
+            raise ValueError("pilot must contain one unique candidate for each priced provider")
+        if model_id in PILOT_BLOCKED_MODELS:
+            raise ValueError(f"deprecated model is blocked from pilot: {model_id}")
+        if model_id not in PRICES:
+            raise ValueError(f"unknown or unpriced model is blocked from pilot: {model_id}")
+        expected = {"input": PRICES[model_id][0], "output": PRICES[model_id][1]}
+        recorded = candidate.get("price_usd_per_million_tokens")
+        try:
+            verified_on = date.fromisoformat(candidate.get("pricing_verified_at", ""))
+            expiry_text = candidate.get("pricing_valid_through")
+            valid_through = date.fromisoformat(expiry_text) if expiry_text else None
+        except (TypeError, ValueError):
+            raise ValueError(f"pricing verification date/expiry invalid for {model_id}") from None
+        if recorded != expected or verified_on != date.today():
+            raise ValueError(f"pricing snapshot missing or differs from local price table for {model_id}")
+        if valid_through is not None and date.today() > valid_through:
+            raise ValueError(f"pricing snapshot expired for {model_id}; verify current price before pilot")
+        providers.add(provider)
+    if providers != {"openai", "gemini"}:
+        raise ValueError("pilot candidates must explicitly include one OpenAI and one Gemini model")
+    if manifest.get("execution_authorized") is not False:
+        raise ValueError("real-model pilot manifest must remain unauthorized until separately approved")
+    return manifest
 
 
 def narrative_text(nar: dict) -> str:
@@ -139,6 +196,16 @@ def git_revision() -> str | None:
         result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True,
                                 check=True, text=True, timeout=2)
         return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def git_is_dirty() -> bool | None:
+    root = Path(__file__).resolve().parents[1]
+    try:
+        result = subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True,
+                                check=True, text=True, timeout=2)
+        return bool(result.stdout.strip())
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -251,7 +318,7 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
         "dataset_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "dataset_rows": meta["rows"],
         "dataset_seed": seed, "provider": provider, "model_id": model_id,
         "result_class": "mock_integration" if provider.startswith("mock") else "real_model",
-        "repair": repair, "repeat": repeat, "git_revision": git_revision(),
+        "repair": repair, "repeat": repeat, "git_revision": git_revision(), "git_dirty": git_is_dirty(),
         "temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
         "max_step_repairs": base.max_step_repairs, "max_narrative_repairs": base.max_narrative_repairs,
         "max_cost_usd_per_run": base.max_cost_usd,
@@ -267,6 +334,11 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
 def run_condition(dataset: str, provider: str, model: str | None, repair: bool, seed: int, repeat: int,
                   base: Settings, *, experiment_id: str = "offline", output_dir: str | Path | None = None,
                   on_update=None) -> dict:
+    provider_name = provider.split(":", 1)[0]
+    if provider_name in PRICED_PROVIDERS and (
+            output_dir is None or base.experiment_budget_path is None or base.experiment_budget_usd is None or
+            base.experiment_max_api_attempts is None):
+        raise ConfigError("real-model evaluation requires a persistent experiment budget and output directory")
     if seed != 0:
         raise ValueError("only the frozen seed-0 datasets are supported by this experiment harness")
     source = FROZEN_ROOT / f"{dataset}.csv"
@@ -295,6 +367,10 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 sandbox_memory_mb=base.sandbox_memory_mb, max_steps=base.max_steps,
                 max_step_repairs=base.max_step_repairs, max_narrative_repairs=base.max_narrative_repairs,
                 review_threshold=base.review_threshold, max_cost_usd=base.max_cost_usd,
+                experiment_budget_path=base.experiment_budget_path,
+                experiment_budget_usd=base.experiment_budget_usd,
+                experiment_max_api_attempts=base.experiment_max_api_attempts,
+                experiment_input_token_floor=base.experiment_input_token_floor,
             )
             run = run_pipeline(source, configured, repair=repair, run_id=run_id)
         except Exception as exc:
@@ -315,6 +391,14 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 "failure_stage": failure.get("stage", "pipeline" if configured is not None else "setup"),
                 "failure_category": _failure_category(exc),
             })
+            if configured is not None and configured.experiment_budget_path:
+                budget_state = ExperimentBudget(
+                    configured.experiment_budget_path, budget_usd=configured.experiment_budget_usd,
+                    max_api_attempts=configured.experiment_max_api_attempts,
+                ).snapshot()
+                row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
+                            "budget_remaining_usd": budget_state["remaining_estimate_usd"],
+                            "budget_api_attempts": budget_state["api_attempts"]})
             if on_update:
                 on_update(row)
             return row
@@ -336,6 +420,14 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             "failure_type": None, "failure_stage": None, "failure_category": None,
             "repair_attempts_reported": run.get("repairs", 0),
         })
+        if configured.experiment_budget_path:
+            budget_state = ExperimentBudget(
+                configured.experiment_budget_path, budget_usd=configured.experiment_budget_usd,
+                max_api_attempts=configured.experiment_max_api_attempts,
+            ).snapshot()
+            row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
+                        "budget_remaining_usd": budget_state["remaining_estimate_usd"],
+                        "budget_api_attempts": budget_state["api_attempts"]})
         if on_update:
             on_update(row)
         return row
@@ -419,6 +511,13 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default="eval/results", help="parent directory for immutable experiment folders")
     ap.add_argument("--experiment-id", default=None, help="unique folder name; an existing ID is rejected")
     ap.add_argument("--estimate-only", action="store_true", help="print a price forecast without constructing a model")
+    ap.add_argument("--budget-usd", type=float, help="required cumulative estimate ceiling for real-model runs")
+    ap.add_argument("--max-api-attempts", type=int, default=40,
+                    help="maximum provider request attempts across all models and repair/retry calls")
+    ap.add_argument("--continue-budget-from", help="copy prior budget.json into this new experiment (settings must match)")
+    ap.add_argument("--validate-pilot-manifest", action="store_true",
+                    help="validate the prepared manifest offline and exit")
+    ap.add_argument("--pilot-manifest", default="eval/pilots/week6-3a-sales.json")
     ap.add_argument("--assumed-input-tokens", type=int, default=20_000)
     ap.add_argument("--assumed-output-tokens", type=int, default=8_000)
     args = ap.parse_args(argv)
@@ -431,6 +530,9 @@ def main(argv=None) -> int:
         raise SystemExit(f"unknown datasets: {unknown}")
     if args.repeats < 1:
         raise SystemExit("--repeats must be at least 1")
+    if args.validate_pilot_manifest:
+        print(json.dumps(validate_pilot_manifest(args.pilot_manifest), indent=2))
+        return 0
     base = Settings.from_env()
     model_ids = {provider: Settings(provider=provider, model=model).resolved_model
                  for provider, model in zip(providers, models, strict=True)}
@@ -444,6 +546,24 @@ def main(argv=None) -> int:
         print(json.dumps(forecast, indent=2))
         return 0
 
+    real_providers = set(providers) & PRICED_PROVIDERS
+    if real_providers and (args.budget_usd is None or not math.isfinite(args.budget_usd) or args.budget_usd <= 0):
+        raise SystemExit("real-model evaluations require an explicit positive --budget-usd")
+    if args.max_api_attempts < 1:
+        raise SystemExit("--max-api-attempts must be positive")
+    for provider in real_providers:
+        model_id = model_ids[provider]
+        if model_id in PILOT_BLOCKED_MODELS:
+            raise SystemExit(f"deprecated model {model_id} is blocked; specify an explicitly verified model")
+        if model_id in PRICE_VALID_THROUGH and date.today() > PRICE_VALID_THROUGH[model_id]:
+            raise SystemExit(f"pricing expired for {model_id}; verify current official pricing before a paid run")
+        try:
+            estimate_cost(model_id, 0, 0)
+        except ConfigError as exc:
+            raise SystemExit(str(exc)) from exc
+    if real_providers and git_is_dirty():
+        raise SystemExit("real-model evaluation requires a clean Git worktree for a reproducible revision")
+
     manual = {key: float(value) for key, value in
               (part.split("=", 1) for part in args.manual_minutes.split(",") if "=" in part)}
     out = create_experiment_dir(args.out, args.experiment_id)
@@ -451,16 +571,34 @@ def main(argv=None) -> int:
     freeze = json.loads((FROZEN_ROOT / "manifest.json").read_text(encoding="utf-8"))
     experiment = {
         "experiment_id": out.name, "created_at": created_at, "git_revision": git_revision(),
+        "git_dirty": git_is_dirty(),
         "datasets": {name: freeze["datasets"][name] for name in datasets},
         "providers_and_models": model_ids, "repeats": args.repeats,
         "repair_conditions": [True] if args.no_ablation else [True, False],
         "settings": {"temperature": 0.0, "cache_enabled": False, "max_steps": base.max_steps,
                      "max_step_repairs": base.max_step_repairs,
                      "max_narrative_repairs": base.max_narrative_repairs,
-                     "max_cost_usd_per_run": base.max_cost_usd},
+                     "max_cost_usd_per_run": base.max_cost_usd,
+                     "experiment_budget_usd": args.budget_usd if real_providers else None,
+                     "max_api_attempts": args.max_api_attempts if real_providers else None,
+                     "concurrency": 1},
         "manual_minutes": manual,
+        "status": "running",
     }
     _atomic_text(out / "experiment.json", json.dumps(experiment, indent=2) + "\n")
+    if real_providers:
+        base = replace(base, experiment_budget_path=out / "budget.json", experiment_budget_usd=args.budget_usd,
+                       experiment_max_api_attempts=args.max_api_attempts)
+        budget = ExperimentBudget(base.experiment_budget_path if not args.continue_budget_from
+                                  else args.continue_budget_from,
+                                  budget_usd=base.experiment_budget_usd,
+                                  max_api_attempts=base.experiment_max_api_attempts)
+        if args.continue_budget_from:
+            budget.copy_to(base.experiment_budget_path)
+        else:
+            ExperimentBudget(base.experiment_budget_path, budget_usd=base.experiment_budget_usd,
+                             max_api_attempts=base.experiment_max_api_attempts)
+        experiment["budget_continued_from"] = args.continue_budget_from
     from .hallucination_eval import DATASET as labeled_cases_path
     from .hallucination_eval import evaluate as evaluate_labeled_cases
 
@@ -479,6 +617,7 @@ def main(argv=None) -> int:
         persist_attempt(out, row)
         _write_summary(out, rows, datasets, manual)
 
+    stopped_on_failure = False
     for dataset, provider, model, repair, repeat in itertools.product(
             datasets, providers, models, [True] if args.no_ablation else [True, False], range(args.repeats)):
         row = run_condition(dataset, provider, model or None, repair, 0, repeat, base,
@@ -488,6 +627,15 @@ def main(argv=None) -> int:
         coverage_text = f"{coverage:.2f}" if coverage is not None else "n/a"
         print(f"{dataset:10s} {provider:11s} repair={str(repair):5s} rep={repeat} "
               f"coverage={coverage_text} status={row['status']}")
+        if provider.split(":", 1)[0] in PRICED_PROVIDERS and row["status"] == "failed":
+            stopped_on_failure = True
+            break
+
+    experiment["status"] = "stopped_on_failure" if stopped_on_failure else "completed"
+    experiment["finished_at"] = datetime.now(timezone.utc).isoformat()
+    if real_providers:
+        experiment["budget_state"] = "budget.json"
+    _atomic_text(out / "experiment.json", json.dumps(experiment, indent=2) + "\n")
 
     print(f"\nWrote {out / 'results.csv'} and {out / 'results.md'}")
     return 0

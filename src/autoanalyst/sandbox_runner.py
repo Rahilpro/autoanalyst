@@ -205,7 +205,22 @@ def main():
         out = {"ok": True, "result": _normalise_result(g.get("RESULT")), "chart": _normalise_chart(g.get("CHART"))}
     except BaseException as exc:  # noqa: BLE001
         _ARMED = False
-        out = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:400]}"}
+        message = str(exc)
+        safe_details = message if message in {
+            "RESULT must be a non-empty dict",
+        } or message.startswith(("unsupported value type ", "RESULT too large")) else "details redacted to protect dataset values"
+        if isinstance(exc, NameError):
+            safe_details = f"name '{exc.name}' is not defined"
+        elif isinstance(exc, ImportError):
+            safe_details = "import not allowed by sandbox"
+        elif isinstance(exc, PermissionError):
+            if "read of" in message:
+                safe_details = "sandbox blocked: read of [path redacted]"
+            elif "file write" in message:
+                safe_details = "sandbox blocked: file write"
+            else:
+                safe_details = "sandbox blocked: access denied"
+        out = {"ok": False, "error": f"{type(exc).__name__}: {safe_details}"}
     finally:
         sys.stdout = real_stdout
     real_stdout.write("\n__AA_RESULT__" + json.dumps(out) + "\n")

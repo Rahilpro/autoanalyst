@@ -27,8 +27,11 @@ def fake_openai(monkeypatch, seen):
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg, finish_reason="stop")],
                                          usage=types.SimpleNamespace(prompt_tokens=11, completion_tokens=22))
 
-    monkeypatch.setattr("openai.OpenAI", lambda **kw: types.SimpleNamespace(
-        chat=types.SimpleNamespace(completions=Completions())))
+    def make_client(**kw):
+        seen["client_kwargs"] = kw
+        return types.SimpleNamespace(chat=types.SimpleNamespace(completions=Completions()))
+
+    monkeypatch.setattr("openai.OpenAI", make_client)
 
 
 def test_openai_reasoning_model_omits_temperature_and_adds_headroom(tmp_path, monkeypatch):
@@ -37,6 +40,7 @@ def test_openai_reasoning_model_omits_temperature_and_adds_headroom(tmp_path, mo
     llm = OpenAILLM("gpt-5-mini", Settings(cache_dir=tmp_path, use_cache=False))
     r = llm.complete("S", "U", stage="t", max_tokens=1000)
     assert "temperature" not in seen and seen["reasoning_effort"] == "low" and seen["max_completion_tokens"] == 3000
+    assert seen["client_kwargs"]["max_retries"] == 0
     assert (r.input_tokens, r.output_tokens) == (11, 22) and r.cost_usd > 0
 
 
@@ -56,13 +60,18 @@ def test_gemini_adapter_counts_thinking_tokens_and_sets_json_mode(tmp_path, monk
             um = types.SimpleNamespace(prompt_token_count=10, candidates_token_count=5, thoughts_token_count=20)
             return types.SimpleNamespace(text='{"a": 1}', usage_metadata=um)
 
-    monkeypatch.setattr("google.genai.Client", lambda **kw: types.SimpleNamespace(models=Models()))
+    def make_client(**kw):
+        seen["client_kwargs"] = kw
+        return types.SimpleNamespace(models=Models())
+
+    monkeypatch.setattr("google.genai.Client", make_client)
     llm = GeminiLLM("gemini-3.8-flash", Settings(cache_dir=tmp_path, use_cache=False))
     r = llm.complete("SYS", "USER", stage="t", max_tokens=100)
     cfg = seen["config"]
     assert seen["model"] == "gemini-3.8-flash" and seen["contents"] == "USER"
     assert cfg.system_instruction == "SYS" and cfg.response_mime_type == "application/json"
     assert cfg.max_output_tokens == 300
+    assert seen["client_kwargs"]["http_options"].retry_options.attempts == 1
     assert (r.input_tokens, r.output_tokens) == (10, 25)  # thinking tokens are billed as output
 
 

@@ -6,10 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 
 from .config import Settings
 from .logging_utils import get_logger, log
@@ -22,9 +26,10 @@ PRICES: dict[str, tuple[float, float]] = {
     "claude-opus-5-5": (15.0, 75.0),
     "claude-haiku-4-5-20251001": (1.0, 5.0),
     "gpt-5-mini": (0.25, 2.0),
+    "gpt-5.6-terra": (2.0, 12.0),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.5, 10.0),
-    "gemini-3.8-flash": (0.75, 3.75),  # intro pricing through 2026-12-31 per third-party summaries
+    "gemini-3.8-flash": (0.75, 3.75),  # official introductory rates through 2026-12-31; checked 2026-10-28
     "gemini-3.6-flash": (0.75, 3.75),
     "gemini-3.5-flash": (1.50, 9.0),
 }
@@ -40,7 +45,7 @@ class ConfigError(Exception):
 
 
 class BudgetExceededError(RuntimeError):
-    """The per-run LLM spending cap was reached."""
+    """A per-run or experiment-wide LLM spending limit was reached."""
 
 
 class LLMFormatError(RuntimeError):
@@ -66,6 +71,145 @@ def estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
     except KeyError as exc:
         raise ConfigError(f"No cost estimate configured for model '{model}'") from exc
     return (tokens_in * pin + tokens_out * pout) / 1_000_000
+
+
+class ExperimentBudget:
+    """Persistent serializable estimate ledger. Failed or interrupted calls retain their reservation."""
+
+    def __init__(self, path: str | Path, *, budget_usd: float, max_api_attempts: int):
+        if not math.isfinite(float(budget_usd)) or budget_usd <= 0 or max_api_attempts <= 0:
+            raise ValueError("experiment budget must be finite and positive; API attempt limit must be positive")
+        self.path = Path(path)
+        self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        self.budget_usd = float(budget_usd)
+        self.max_api_attempts = int(max_api_attempts)
+        with self._locked():
+            state = self._read_state()
+            if state is None:
+                self._write_state(self._empty_state())
+            else:
+                self._validate_state(state)
+
+    def _empty_state(self) -> dict:
+        return {"schema_version": 1, "budget_usd": self.budget_usd,
+                "max_api_attempts": self.max_api_attempts, "attempts": []}
+
+    @contextmanager
+    def _locked(self):
+        try:
+            import fcntl
+        except ImportError as exc:  # Fail closed where interprocess locking is unavailable.
+            raise RuntimeError("experiment budget requires OS file locking") from exc
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _read_state(self) -> dict | None:
+        if not self.path.exists():
+            return None
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def _validate_state(self, state: dict) -> None:
+        if (state.get("schema_version") != 1 or
+                state.get("budget_usd") != self.budget_usd or
+                state.get("max_api_attempts") != self.max_api_attempts or
+                not isinstance(state.get("attempts"), list)):
+            raise ValueError("saved experiment budget settings do not match; refusing to reset budget state")
+
+    def _write_state(self, state: dict) -> None:
+        tmp = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def reserve(self, model: str, stage: str, input_token_bound: int, output_token_bound: int) -> str:
+        if input_token_bound < 0 or output_token_bound < 0:
+            raise ValueError("token bounds cannot be negative")
+        estimate = estimate_cost(model, input_token_bound, output_token_bound)
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+            spent = sum(float(item["estimated_cost_usd"]) for item in state["attempts"])
+            if len(state["attempts"]) >= self.max_api_attempts:
+                raise BudgetExceededError("experiment API attempt limit reached")
+            if spent + estimate > self.budget_usd + 1e-12:
+                raise BudgetExceededError("remaining experiment budget is insufficient for conservative request estimate")
+            reservation_id = uuid.uuid4().hex
+            state["attempts"].append({
+                "reservation_id": reservation_id, "model_id": model, "stage": stage,
+                "status": "reserved", "input_token_bound": input_token_bound,
+                "output_token_bound": output_token_bound, "reserved_cost_usd": estimate,
+                "estimated_cost_usd": estimate, "usage_tokens_in": None, "usage_tokens_out": None,
+                "estimate_basis": "conservative request reservation; not provider billing",
+            })
+            self._write_state(state)
+        return reservation_id
+
+    def settle(self, reservation_id: str, input_tokens: int | None, output_tokens: int | None) -> None:
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+            row = self._reservation(state, reservation_id)
+            if input_tokens is None or output_tokens is None or input_tokens <= 0 or output_tokens <= 0:
+                row["status"] = "completed_usage_unavailable"
+                row["estimate_basis"] = "retained conservative reservation; provider usage unavailable"
+            else:
+                row["status"] = "completed_usage_estimate"
+                row["usage_tokens_in"] = int(input_tokens)
+                row["usage_tokens_out"] = int(output_tokens)
+                row["estimated_cost_usd"] = estimate_cost(row["model_id"], int(input_tokens), int(output_tokens))
+                row["estimate_basis"] = "provider token usage multiplied by local price table; not provider billing"
+            self._write_state(state)
+
+    def fail(self, reservation_id: str) -> None:
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+            row = self._reservation(state, reservation_id)
+            row["status"] = "failed_usage_unknown"
+            row["estimate_basis"] = "full conservative reservation retained; failed call billing unknown"
+            self._write_state(state)
+
+    @staticmethod
+    def _reservation(state: dict, reservation_id: str) -> dict:
+        for row in state["attempts"]:
+            if row["reservation_id"] == reservation_id:
+                return row
+        raise ValueError("budget reservation was not found")
+
+    def snapshot(self) -> dict:
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+        return {**state, "api_attempts": len(state["attempts"]),
+                "estimated_spend_usd": round(sum(float(item["estimated_cost_usd"])
+                                                   for item in state["attempts"]), 8),
+                "remaining_estimate_usd": round(self.budget_usd - sum(float(item["estimated_cost_usd"])
+                                                                        for item in state["attempts"]), 8),
+                "billing_status": "estimate_only; reconcile against provider invoice"}
+
+    def copy_to(self, target: str | Path) -> Path:
+        """Copy a validated persistent ledger to a new experiment without altering its source."""
+        target_path = Path(target)
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+            if target_path.exists():
+                raise FileExistsError(f"budget state already exists: {target_path}")
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target_path.with_name(f".{target_path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, target_path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return target_path
 
 
 TRANSIENT_CODES = {408, 409, 429, 500, 502, 503, 504, 529}
@@ -139,6 +283,16 @@ class BaseLLM:
         self.settings = settings or Settings()
         self.use_cache = self.settings.use_cache if use_cache is None else use_cache
         self.usage: list[dict] = []
+        budget_values = (self.settings.experiment_budget_path, self.settings.experiment_budget_usd,
+                         self.settings.experiment_max_api_attempts)
+        if any(value is not None for value in budget_values) and not all(value is not None for value in budget_values):
+            raise ConfigError("experiment budget path, USD limit, and API attempt limit must be configured together")
+        self.experiment_budget = (
+            ExperimentBudget(self.settings.experiment_budget_path,
+                             budget_usd=self.settings.experiment_budget_usd,
+                             max_api_attempts=self.settings.experiment_max_api_attempts)
+            if self.name in PRICED_PROVIDERS and all(value is not None for value in budget_values) else None
+        )
 
     # -- provider hook ----------------------------------------------------------------------
     def _call(self, system: str, user: str, max_tokens: int, temperature: float) -> LLMResponse:
@@ -167,19 +321,18 @@ class BaseLLM:
         last_exc: Exception | None = None
         max_attempts = 5
         for attempt in range(max_attempts):
+            reservation_id = None
+            if self.experiment_budget is not None:
+                input_bound = max(self.settings.experiment_input_token_floor,
+                                  len(system.encode("utf-8")) + len(user.encode("utf-8")))
+                # Both existing adapters reserve up to three times the logical output limit.
+                reservation_id = self.experiment_budget.reserve(self.model, stage, input_bound, max_tokens * 3)
             try:
                 t0 = time.perf_counter()
                 resp = self._call(system, user, max_tokens, temperature)
-                resp.latency_s = time.perf_counter() - t0
-                resp.model = self.model
-                try:
-                    resp.cost_usd = estimate_cost(self.model, resp.input_tokens, resp.output_tokens)
-                except ConfigError:
-                    if self.name in PRICED_PROVIDERS:
-                        raise
-                    resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
-                break
             except Exception as exc:
+                if reservation_id is not None:
+                    self.experiment_budget.fail(reservation_id)
                 last_exc = exc
                 transient = is_transient(exc)
                 log(logger, "llm_retry", stage=stage, attempt=attempt + 1, error=type(exc).__name__,
@@ -189,6 +342,18 @@ class BaseLLM:
                     raise RuntimeError(f"LLM call failed (not retryable): {explain(exc)}") from exc
                 if attempt < max_attempts - 1:
                     time.sleep(min(3 * 3**attempt, 45))  # 3s, 9s, 27s, 45s
+            else:
+                resp.latency_s = time.perf_counter() - t0
+                resp.model = self.model
+                try:
+                    resp.cost_usd = estimate_cost(self.model, resp.input_tokens, resp.output_tokens)
+                except ConfigError:
+                    if self.name in PRICED_PROVIDERS:
+                        raise
+                    resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
+                if reservation_id is not None:
+                    self.experiment_budget.settle(reservation_id, resp.input_tokens, resp.output_tokens)
+                break
         else:
             raise RuntimeError(f"LLM call failed after {max_attempts} attempts: {last_exc}") from last_exc
 
@@ -260,7 +425,7 @@ class OpenAILLM(BaseLLM):
         else:
             kwargs["temperature"] = temperature
             kwargs["max_completion_tokens"] = max_tokens
-        out = OpenAI(timeout=TIMEOUT_S).chat.completions.create(
+        out = OpenAI(timeout=TIMEOUT_S, max_retries=0).chat.completions.create(
             model=self.model,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
             **kwargs,
@@ -278,7 +443,9 @@ class GeminiLLM(BaseLLM):
         from google import genai  # lazy import; key read from GEMINI_API_KEY or GOOGLE_API_KEY
         from google.genai import types
 
-        client = genai.Client(http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000))
+        retry_options = types.HttpRetryOptions(attempts=1)
+        client = genai.Client(http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000,
+                                                              retry_options=retry_options))
         resp = client.models.generate_content(
             model=self.model,
             contents=user,

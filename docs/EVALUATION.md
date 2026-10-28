@@ -54,6 +54,16 @@ The dry-run forecast assumes 20,000 input and 8,000 output tokens per run, 18 ru
 
 The existing per-run guard is not a strict per-request or experiment-wide cap: a request can cross the per-run threshold, failed retries may not report billable usage, and separate runs have independent counters. Its default is $1 per run, which does not impose the proposed $1.782 cumulative limit. Use a separately approved cumulative limit and stop between pilot batches; do not describe the estimate as a cap. The frozen healthcare dataset is synthetic but includes an email-shaped field; exclude or remove it before sending any data to an external model.
 
+## Week 6.3A pilot preflight
+
+The one-run-per-model sales pilot estimates $0.136 for GPT-5.6 Terra ($2/$12 per million input/output tokens) plus $0.045 for Gemini 3.8 Flash ($0.75/$3.75), using 20,000 input and 8,000 output tokens per model run. Total forecast is $0.181, or $0.2715 with 50% contingency. These are assumptions, not measured usage or billed costs. Prices were checked on 2026-10-28 against the [OpenAI model/pricing pages](https://developers.openai.com/api/docs/models/gpt-5.6-terra) and [Google pricing page](https://ai.google.dev/gemini-api/docs/pricing); Gemini introductory pricing ends 2026-12-31. The preceding 36-run forecast refers to the earlier gpt-5-mini candidate, which official OpenAI documentation currently marks deprecated; it is not the proposed pilot budget.
+
+The harness requires explicit `--budget-usd` for real-model runs. It reserves an upper token-based cost estimate before each request, including retries and repair calls, serializes reservations with an OS file lock, enforces a cumulative attempt count, and persists `budget.json`. Failed and interrupted attempts keep their full reservation if usage is unknown. The estimate is not provider billing or a provider-side hard ceiling; the existing $1 per-run guard remains separate.
+
+The prepared pilot uses a $10 cumulative estimate budget, at most 40 provider request attempts across both models, one repeat per model, repair enabled, and concurrency 1. Its candidates, dataset hash, settings, stop rules, and approval flags are in `eval/pilots/week6-3a-sales.json`. The offline validator does not execute it. GPT-5.6 Terra is listed for Chat Completions and Gemini 3.8 Flash as stable, but account access was not tested. Locally observed SDK versions are openai 3.36.0 and google-genai 2.32.0; the declared dependency minimums remain broad. Both adapters now disable hidden SDK retries so individual calls are visible to this budget accounting.
+
+For continuation after interruption, use a new experiment ID and `--continue-budget-from <prior-experiment>/budget.json`; this copies the previous ledger, including retained reservations, without changing the old experiment. Existing IDs are never reused. Healthcare is synthetic but contains an email-shaped column; email and ID-like columns are omitted from model profiling prompts and the dataframe used by generated analysis code. Keep that field excluded if the dataset is later sent to any external system.
+
 ## Limitations
 
 - Synthetic planted effects are easier than real datasets and do not represent external validity.

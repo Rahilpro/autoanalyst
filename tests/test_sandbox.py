@@ -78,6 +78,16 @@ def test_result_must_be_serialisable(dataset):
     assert not r.ok and "unsupported value type" in r.error
 
 
+def test_sandbox_error_redacts_dataset_values(tmp_path):
+    path = tmp_path / "private.csv"
+    pd.DataFrame({"private_col": ["person@example.test"]}).to_csv(path, index=False)
+    result = run_code("raise ValueError(str(df['private_col'].iloc[0]))", path)
+
+    assert not result.ok
+    assert "ValueError" in result.error
+    assert "person@example.test" not in result.error
+
+
 # NEW: Ensure the sandbox cannot read other files beside the dataset.
 def test_runtime_blocks_sibling_dataset_files(dataset, tmp_path):
     """Generated code must not read neighboring files in the dataset directory."""

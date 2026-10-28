@@ -1,0 +1,78 @@
+{
+  "pilot_id": "week6-3a-sales-v1",
+  "created_at_utc": "2026-10-28",
+  "git_revision": "7936fe3",
+  "git_worktree_clean_at_preparation": false,
+  "execution_requires_clean_worktree": true,
+  "executed": false,
+  "execution_authorized": false,
+  "dataset": {
+    "name": "sales",
+    "path": "eval/frozen/seed0-v1/sales.csv",
+    "seed": 0,
+    "sha256": "9eaac2098376e0aebfa09f1ffd16c9b8649d97f66dd4c0b4ba4923816262052d",
+    "objective": "Describe order volume, regional/category revenue, monthly revenue trend, missing discounts, correlations, and outliers; do not imply causation."
+  },
+  "models": [
+    {
+      "provider": "openai",
+      "model_id": "gpt-5.6-terra",
+      "candidate_status": "officially listed; account access untested",
+      "pricing_verified_at": "2026-10-28",
+      "price_usd_per_million_tokens": {"input": 2.0, "output": 12.0},
+      "official_model_url": "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
+      "official_pricing_url": "https://developers.openai.com/api/docs/pricing",
+      "local_sdk_version_observed": "openai 3.36.0",
+      "request_parameters": {
+        "temperature": "omitted for reasoning model",
+        "reasoning_effort": "low",
+        "max_completion_tokens": "three times AutoAnalyst logical max_tokens"
+      }
+    },
+    {
+      "provider": "gemini",
+      "model_id": "gemini-3.8-flash",
+      "candidate_status": "officially listed stable model; account access untested",
+      "pricing_verified_at": "2026-10-28",
+      "price_usd_per_million_tokens": {"input": 0.75, "output": 3.75},
+      "pricing_valid_through": "2026-12-31",
+      "official_model_url": "https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash",
+      "official_pricing_url": "https://ai.google.dev/gemini-api/docs/pricing",
+      "local_sdk_version_observed": "google-genai 2.32.0",
+      "request_parameters": {
+        "temperature": 0.0,
+        "response_mime_type": "application/json",
+        "max_output_tokens": "three times AutoAnalyst logical max_tokens",
+        "retry_options_attempts": 1
+      }
+    }
+  ],
+  "repeat_count_per_model": 1,
+  "repair_enabled": true,
+  "concurrency": 1,
+  "output_root": "eval/results",
+  "experiment_id": "week6-3a-sales-real-pilot-v1",
+  "budget_usd": 10.0,
+  "max_api_attempts": 40,
+  "request_reservation": {
+    "input_token_floor": 20000,
+    "output_token_bound": "three times stage logical max_tokens; at most 18000 for current stages",
+    "estimated_max_single_attempt_usd": {"openai": 0.256, "gemini": 0.0825},
+    "uncertainty": "input bound is at least the prompt byte count; provider tokenization, billing and failed-request usage remain uncertain"
+  },
+  "forecast_assumptions_per_model_run": {"input_tokens": 20000, "output_tokens": 8000},
+  "forecast_usd": {"openai": 0.136, "gemini": 0.045, "total": 0.181, "with_50_percent_contingency": 0.2715},
+  "failure_and_stop_rules": [
+    "Reserve estimated maximum request cost before every provider request, including retries and repair calls.",
+    "Stop before a request if the cumulative estimate or 40-attempt limit would be exceeded.",
+    "Retain the full reservation when a request fails or process interruption leaves usage unknown.",
+    "Stop scheduling later model runs after the first failed real-model run; preserve prior attempt rows and budget.json.",
+    "Do not reuse an experiment ID. After an interruption, create a new ID and pass --continue-budget-from <prior-experiment>/budget.json to carry forward the cumulative ledger without mutating prior artifacts."
+  ],
+  "limitations": [
+    "Estimated costs are not provider invoice amounts or a provider-side billing ceiling.",
+    "One run per model is a pilot smoke comparison, not a statistically powered benchmark.",
+    "No external API request or account-level availability check has been made.",
+    "The model prices must be rechecked on the approval date."
+  ]
+}

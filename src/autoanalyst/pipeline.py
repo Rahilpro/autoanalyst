@@ -113,11 +113,15 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
             ledger = FactLedger()
             profile_facts(prof, ledger)
             view = prompt_profile(prof)
-            issue_dicts = [asdict(i) for i in issues]
+            pii_columns = {c["name"] for c in prof["columns"] if c["pii_suspected"]}
+            issue_dicts = [asdict(i) for i in issues
+                           if not any(f"'{column}'" in i.message for column in pii_columns)]
+            analysis_path = silver / "analysis.parquet"
+            clean.drop(columns=list(pii_columns), errors="ignore").to_parquet(analysis_path, index=False)
         with tracked_stage("plan"):
             steps = plan_steps(llm, view, issue_dicts, goal, settings)
         with tracked_stage("execute"):
-            outcomes = execute_steps(steps, silver_path, ledger, llm, view, settings)
+            outcomes = execute_steps(steps, analysis_path, ledger, llm, view, settings)
         with tracked_stage("narrate_verify"):
             result = narrate(llm, ledger, issue_dicts, goal, settings, repair=repair)
         verification, raw_verification = result["verification"], result["raw_verification"]
