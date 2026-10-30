@@ -640,10 +640,13 @@ class BaseLLM:
                     status_code = next((getattr(exc, attr, None) for attr in
                                         ("status_code", "http_status", "code")
                                         if isinstance(getattr(exc, attr, None), int)), None)
-                    failure = "quota/rate-limit response (HTTP 429)" if status_code == 429 else type(exc).__name__
+                    failure = f"HTTP {status_code}" if status_code is not None else type(exc).__name__
                     log(logger, "bounded_gemini_attempt_stopped", stage=stage, error=type(exc).__name__,
                         http_status=status_code)
-                    raise RuntimeError(f"bounded Gemini pilot stopped after {failure}") from None
+                    safe_error = RuntimeError(f"bounded Gemini pilot stopped after {failure}")
+                    if status_code is not None:
+                        safe_error.http_status = status_code
+                    raise safe_error from None
                 transient = is_transient(exc)
                 log(logger, "llm_retry", stage=stage, attempt=attempt + 1, error=type(exc).__name__,
                     transient=transient)

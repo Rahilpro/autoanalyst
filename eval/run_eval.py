@@ -254,6 +254,11 @@ def _frozen_insights(dataset: str) -> list[Insight]:
 
 
 def _failure_category(exc: Exception) -> str:
+    http_status = getattr(exc, "http_status", None)
+    if http_status == 429:
+        return "rate_limited"
+    if http_status in {500, 502, 503, 504}:
+        return "provider_unavailable"
     message = str(exc).lower()
     if any(token in message for token in ("daily quota", "perday", "per_day", "quota exhausted")):
         return "quota_exhausted"
@@ -359,7 +364,8 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
     row.update({"numbers_checked": None, "insight_coverage": None, "covered": [], "missed": [],
                 "status": None, "needs_review": None, "latency_s": None, "input_tokens": None,
                 "output_tokens": None, "cost_usd": None, "failure_type": None,
-                "failure_stage": None, "failure_category": None, "stage_timings": "{}"})
+                "failure_stage": None, "failure_category": None, "failure_http_status": None,
+                "stage_timings": "{}"})
     return row
 
 
@@ -427,6 +433,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 "stage_timings": json.dumps(failure.get("stage_timings", {}), sort_keys=True),
                 "failure_type": type(exc).__name__,
                 "failure_stage": failure.get("stage", "pipeline" if configured is not None else "setup"),
+                "failure_http_status": failure.get("http_status", getattr(exc, "http_status", None)),
                 "failure_category": _failure_category(exc),
             })
             if configured is not None and configured.experiment_budget_path:
@@ -434,6 +441,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                     configured.experiment_budget_path, budget_usd=configured.experiment_budget_usd,
                     max_api_attempts=configured.experiment_max_api_attempts,
                     max_input_tokens=configured.experiment_max_input_tokens,
+                    min_request_interval_s=(15 if configured.billing_mode == "gemini_bounded_free" else 0),
                 ).snapshot()
                 row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
                             "budget_remaining_usd": budget_state["remaining_estimate_usd"],
@@ -467,6 +475,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 configured.experiment_budget_path, budget_usd=configured.experiment_budget_usd,
                 max_api_attempts=configured.experiment_max_api_attempts,
                 max_input_tokens=configured.experiment_max_input_tokens,
+                min_request_interval_s=(15 if configured.billing_mode == "gemini_bounded_free" else 0),
             ).snapshot()
             row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
                         "budget_remaining_usd": budget_state["remaining_estimate_usd"],

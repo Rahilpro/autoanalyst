@@ -183,6 +183,9 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
     except Exception as exc:
         failed_at = time.time()
         failure = {"error_type": type(exc).__name__, "failed_at": failed_at, "stage": current_stage}
+        http_status = getattr(exc, "http_status", None)
+        if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
+            failure["http_status"] = http_status
         if timings:
             failure["stage_timings"] = timings
         if llm is not None:

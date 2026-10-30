@@ -260,6 +260,45 @@ def test_bounded_llm_stops_after_one_429_without_retry_or_secret_disclosure(tmp_
     assert "secret-bearing provider diagnostic" not in str(failure.value)
 
 
+def test_bounded_llm_preserves_http_503_without_retry_or_raw_error(tmp_path, caplog):
+    proof = tmp_path / "bounded.json"
+    proof.write_text(json.dumps(bounded_attestation()))
+    settings = Settings(
+        provider="gemini", model="gemini-3.6-flash", cache_dir=tmp_path, use_cache=False,
+        billing_mode="gemini_bounded_free", gemini_bounded_pilot_attestation=proof,
+        experiment_budget_path=tmp_path / "shared-budget.json", experiment_budget_usd=10,
+        experiment_max_api_attempts=4, experiment_max_input_tokens=84_096,
+    )
+
+    class Unavailable(BaseLLM):
+        name = "gemini"
+
+        def __init__(self):
+            super().__init__("gemini-3.6-flash", settings, use_cache=False)
+            self.calls = 0
+
+        def _call(self, *_args):
+            self.calls += 1
+            error = RuntimeError("raw upstream payload secret-value")
+            error.status_code = 503
+            raise error
+
+    llm = Unavailable()
+    with pytest.raises(RuntimeError, match="HTTP 503") as failure:
+        llm.complete("system", "synthetic", stage="repair_code", max_tokens=100)
+    state = ExperimentBudget(
+        settings.experiment_budget_path, budget_usd=10, max_api_attempts=4,
+        max_input_tokens=84_096, min_request_interval_s=15,
+    ).snapshot()
+    assert llm.calls == 1
+    assert getattr(failure.value, "http_status", None) == 503
+    assert state["api_attempts"] == 1
+    assert state["attempts"][0]["stage"] == "repair_code"
+    assert state["attempts"][0]["status"] == "failed_usage_unknown"
+    assert "raw upstream payload" not in caplog.text
+    assert "raw upstream payload" not in str(failure.value)
+
+
 def test_bounded_json_response_does_not_trigger_hidden_format_retry():
     from types import SimpleNamespace
 

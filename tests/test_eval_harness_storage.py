@@ -15,6 +15,7 @@ from eval.run_eval import (
 )
 
 from autoanalyst.config import Settings
+from autoanalyst.llm import ExperimentBudget
 from autoanalyst.pipeline import read_table
 from autoanalyst.profiling import clean_dataframe
 
@@ -83,6 +84,69 @@ def test_running_attempt_is_updated_after_failure_without_losing_prior_attempt(t
     assert saved["status"].tolist() == ["completed", "failed"]
     assert row["failure_category"] == "quota_exhausted"
     assert "secret" not in (out / "results.csv").read_text()
+
+
+def test_bounded_failure_persists_503_row_and_reopens_shared_ledger(tmp_path, monkeypatch):
+    out = create_experiment_dir(tmp_path, "bounded-s4-503")
+    shared_ledger = tmp_path / "project-day-ledger.json"
+    budget = ExperimentBudget(
+        shared_ledger, budget_usd=10, max_api_attempts=4,
+        max_input_tokens=84_096, min_request_interval_s=15,
+    )
+    plan_id = budget.reserve("gemini-3.6-flash", "plan", 21_024, 18_000)
+    budget.settle(plan_id, 1_331, 3_895)
+    repair_id = budget.reserve("gemini-3.6-flash", "repair_code", 21_024, 12_000)
+    budget.fail(repair_id)
+
+    base = Settings(
+        provider="gemini", model="gemini-3.6-flash", cache_dir=tmp_path / "cache",
+        data_dir=tmp_path / "unused-lake", use_cache=False, billing_mode="gemini_bounded_free",
+        gemini_bounded_pilot_attestation=tmp_path / "attestation.json",
+        experiment_budget_path=shared_ledger, experiment_budget_usd=10,
+        experiment_max_api_attempts=4, experiment_max_input_tokens=84_096,
+    )
+    provider_failure = RuntimeError("bounded Gemini pilot stopped after HTTP 503; raw body SECRET_SENTINEL")
+    provider_failure.http_status = 503
+
+    def fail_pipeline(_source, configured, *, repair, run_id):
+        assert repair is True
+        gold = configured.data_dir / "gold" / run_id
+        gold.mkdir(parents=True)
+        (gold / "run.json").write_text(json.dumps({
+            "status": "failed",
+            "failure": {
+                "error_type": "RuntimeError", "stage": "execute", "http_status": 503,
+                "usage": {"calls": 1, "input_tokens": 1_331, "output_tokens": 3_895},
+                "stage_timings": {"plan": 0.2, "execute": 3.0},
+            },
+        }))
+        raise provider_failure
+
+    monkeypatch.setattr("eval.run_eval.run_pipeline", fail_pipeline)
+
+    def persist(row):
+        persist_attempt(out, row)
+
+    row = run_condition(
+        "sales", "gemini", "gemini-3.6-flash", True, 0, 0, base,
+        experiment_id=out.name, output_dir=out, on_update=persist,
+    )
+
+    saved = pd.read_csv(out / "results.csv").iloc[0]
+    snapshot = ExperimentBudget(
+        shared_ledger, budget_usd=10, max_api_attempts=4,
+        max_input_tokens=84_096, min_request_interval_s=15,
+    ).snapshot()
+    assert row["status"] == saved["status"] == "failed"
+    assert row["failure_stage"] == "execute"
+    assert row["failure_http_status"] == 503
+    assert row["failure_category"] == "provider_unavailable"
+    assert row["budget_api_attempts"] == snapshot["api_attempts"] == 2
+    assert row["budget_input_tokens_reserved"] == snapshot["input_tokens_reserved"] == 42_048
+    assert [attempt["status"] for attempt in snapshot["attempts"]] == [
+        "completed_usage_estimate", "failed_usage_unknown",
+    ]
+    assert "SECRET_SENTINEL" not in (out / "results.csv").read_text()
 
 
 def test_run_artifact_setup_failure_is_persisted_as_failed(tmp_path):

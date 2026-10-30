@@ -116,6 +116,55 @@ def test_invalid_input_fails_cleanly_and_is_recorded(tmp_path, settings):
     assert store.list_runs(settings.db_path)[0]["status"] == "failed"
 
 
+def test_s4_sandbox_failure_and_repair_503_are_persisted_safely(sales_csv, settings, monkeypatch):
+    from dataclasses import replace
+
+    from autoanalyst.sandbox import SandboxResult
+
+    configured = replace(settings, provider="gemini", model="gemini-3.6-flash",
+                         billing_mode="gemini_bounded_free")
+    steps = [{"id": f"S{i}", "title": f"step {i}", "rationale": "", "code": f"S{i}"}
+             for i in range(1, 5)]
+    monkeypatch.setattr("autoanalyst.pipeline.plan_steps", lambda *_args: steps)
+
+    executed = []
+
+    def sandbox(code, *_args, **_kwargs):
+        executed.append(code)
+        if code == "S4":
+            return SandboxResult(False, error="KeyError: synthetic missing field", duration_s=0.01)
+        return SandboxResult(True, result={"count": 1}, duration_s=0.01)
+
+    monkeypatch.setattr("autoanalyst.analysis.run_code", sandbox)
+
+    class RepairUnavailable:
+        usage = []
+        settings = configured
+
+        def complete(self, *_args, stage, **_kwargs):
+            assert stage == "repair_code"
+            error = RuntimeError("bounded Gemini pilot stopped after HTTP 503; payload SECRET_SENTINEL")
+            error.http_status = 503
+            raise error
+
+        def totals(self):
+            return {"calls": 1, "input_tokens": 25, "output_tokens": 0, "cost_usd": 0,
+                    "paid_tier_equivalent_cost_usd": 0, "billable_cost_usd": None, "latency_s": 0}
+
+    run_id = "bounded-s4-repair-503"
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        run_pipeline(sales_csv, configured, llm=RepairUnavailable(), run_id=run_id)
+
+    stored = store.get_run(settings.db_path, run_id)
+    metadata = json.loads(stored["meta_json"])
+    failure = metadata["failure"]
+    assert executed == ["S1", "S2", "S3", "S4"]
+    assert stored["status"] == "failed"
+    assert failure["stage"] == "execute" and failure["http_status"] == 503
+    assert "SECRET_SENTINEL" not in stored["meta_json"]
+    assert store.get_audit(settings.db_path, run_id)[-1]["action"] == "run_failed"
+
+
 def test_report_failure_marks_manifest_failed_without_leaking_exception(sales_csv, settings, monkeypatch, caplog):
     rid = "report-failure-test"
     llm = ScriptedLLM({"plan": {"steps": []},
