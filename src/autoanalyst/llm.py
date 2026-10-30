@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .config import Settings
 from .logging_utils import get_logger, log
@@ -43,6 +44,7 @@ KEY_ENV = {"anthropic": ("ANTHROPIC_API_KEY",), "openai": ("OPENAI_API_KEY",),
            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY")}
 TIMEOUT_S = 120
 GEMINI_PROBE_TIMEOUT_S = 20
+GEMINI_BOUNDED_INPUT_OVERHEAD = 1_024
 
 
 class ConfigError(Exception):
@@ -191,19 +193,117 @@ def validate_gemini_free_tier_attestation(
     }
 
 
+def validate_gemini_bounded_pilot_attestation(
+    path: str | Path, *, model: str, max_api_attempts: int,
+    now: datetime | None = None,
+) -> dict:
+    """Validate operator assertions for a bounded run without inventing usage telemetry.
+
+    This is intentionally separate from the strict telemetry-based validator. The
+    operator asserts exclusive project use and no calls since the current Pacific
+    daily reset; those assertions are assumptions, not provider-observed counters.
+    """
+    try:
+        proof = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"bounded Gemini pilot attestation is unavailable or invalid: {type(exc).__name__}") from None
+    if model != "gemini-3.6-flash":
+        raise ConfigError("bounded Free Tier pilot mode only supports gemini-3.6-flash")
+    if max_api_attempts != 4:
+        raise ConfigError("bounded Free Tier pilot requires exactly four total API attempts")
+    if (proof.get("schema_version") != 1 or proof.get("mode") != "exclusive_free_tier_pilot" or
+            proof.get("provider") != "gemini" or proof.get("model_id") != model or
+            proof.get("usage_tier") != "free"):
+        raise ConfigError("bounded pilot attestation must identify Gemini 3.6 on the Free Tier")
+    confirmations = (
+        ("project_billing_enabled", False, "project billing must be disabled"),
+        ("key_association_confirmed", True, "active key association must be confirmed"),
+        ("model_available_in_free_tier", True, "model Free Tier availability must be confirmed"),
+        ("model_quota_confirmed", True, "model-specific quota must be confirmed"),
+        ("exclusive_use_confirmed", True, "exclusive project use must be confirmed"),
+        ("no_api_usage_since_reset_confirmed", True, "no API usage since reset must be confirmed"),
+        ("single_execution_host_confirmed", True, "single execution host must be confirmed"),
+        ("operator_confirmed", True, "operator confirmation is required"),
+    )
+    for key, expected, message in confirmations:
+        if proof.get(key) is not expected:
+            raise ConfigError(message)
+    if not isinstance(proof.get("project_id"), str) or len(proof["project_id"].strip()) < 6:
+        raise ConfigError("bounded pilot needs the selected Google project ID to scope its persistent ledger")
+    if (not isinstance(proof.get("evidence_source"), str) or not proof["evidence_source"].strip() or
+            proof.get("usage_basis") != "operator_exclusive_project_since_daily_reset"):
+        raise ConfigError("bounded pilot must identify its evidence source and operator-confirmation usage basis")
+    if "observed_usage" in proof or any(key in proof for key in
+                                         ("requests_today", "input_tokens_current_minute", "remaining_quota")):
+        raise ConfigError("bounded mode must not contain inferred or telemetry usage counts")
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    try:
+        checked = datetime.fromisoformat(proof["checked_at_utc"].replace("Z", "+00:00"))
+        reset = datetime.fromisoformat(proof["reset_boundary_utc"].replace("Z", "+00:00"))
+        pricing_date = date.fromisoformat(proof["pricing_verified_at"])
+        if checked.tzinfo is None or reset.tzinfo is None:
+            raise ValueError
+        checked, reset = checked.astimezone(timezone.utc), reset.astimezone(timezone.utc)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ConfigError("bounded pilot requires timezone-aware check/reset timestamps and a pricing date") from None
+    if now - checked < timedelta(minutes=-5) or now - checked > timedelta(minutes=10):
+        raise ConfigError("bounded pilot confirmation is stale or future-dated; reconfirm immediately before execution")
+    if pricing_date != now.date():
+        raise ConfigError("bounded pilot pricing snapshot is not verified for today")
+    pacific = ZoneInfo("America/Los_Angeles")
+    expected_reset = datetime.combine(now.astimezone(pacific).date(), datetime.min.time(), pacific).astimezone(timezone.utc)
+    if reset != expected_reset:
+        raise ConfigError("bounded pilot must use the current midnight Pacific quota-reset boundary")
+    if checked < reset or now < reset:
+        raise ConfigError("bounded pilot must be attested after today's Pacific quota reset")
+    expected_paid = {"input": PRICES[model][0], "output": PRICES[model][1]}
+    if (proof.get("free_rate_usd_per_million_tokens") != {"input": 0.0, "output": 0.0} or
+            proof.get("paid_equivalent_rate_usd_per_million_tokens") != expected_paid):
+        raise ConfigError("bounded pilot pricing differs from the verified local model price table")
+    limits = proof.get("quota_limits")
+    keys = ("requests_per_minute", "input_tokens_per_minute", "requests_per_day")
+    if (not isinstance(limits, dict) or limits.get("model_id") != model or
+            any(isinstance(limits.get(key), bool) or not isinstance(limits.get(key), int) for key in keys)):
+        raise ConfigError("bounded pilot needs integer, model-specific AI Studio quota limits")
+    rpm, tpm, rpd = (limits[key] for key in keys)
+    if rpm < max_api_attempts or rpd < max_api_attempts:
+        raise ConfigError("AI Studio RPM/RPD limits are below the four-attempt cap")
+    input_budget = max_api_attempts * (Settings().experiment_input_token_floor + GEMINI_BOUNDED_INPUT_OVERHEAD)
+    if tpm < input_budget:
+        raise ConfigError(f"AI Studio input TPM is below the {input_budget:,}-token bounded input ceiling")
+    return {
+        "mode": "exclusive_free_tier_pilot",
+        "model_id": model,
+        "project_fingerprint": hashlib.sha256(proof["project_id"].strip().encode()).hexdigest()[:20],
+        "usage_basis": "operator_exclusive_project_since_daily_reset",
+        "provider_usage_telemetry": "unavailable; not represented as observed counts",
+        "quota_limits": {"model_id": model, **{key: limits[key] for key in keys}},
+        "reset_boundary_utc": reset.isoformat(),
+        "checked_at_utc": checked.isoformat(),
+        "pricing_verified_at": pricing_date.isoformat(),
+        "local_max_api_attempts": max_api_attempts,
+        "local_input_token_ceiling": input_budget,
+        "input_token_safety_basis": "UTF-8 prompt byte bound plus 1,024-token per-request allowance",
+        "min_seconds_between_request_starts": 15,
+        "evidence_source": proof["evidence_source"].strip(),
+    }
+
+
 class ExperimentBudget:
     """Persistent serializable estimate ledger. Failed or interrupted calls retain their reservation."""
 
     def __init__(self, path: str | Path, *, budget_usd: float, max_api_attempts: int,
-                 max_input_tokens: int | None = None):
+                 max_input_tokens: int | None = None, min_request_interval_s: float = 0):
         if (not math.isfinite(float(budget_usd)) or budget_usd <= 0 or max_api_attempts <= 0 or
-                (max_input_tokens is not None and max_input_tokens <= 0)):
+                (max_input_tokens is not None and max_input_tokens <= 0) or
+                not math.isfinite(float(min_request_interval_s)) or min_request_interval_s < 0):
             raise ValueError("experiment budget must be finite and positive; API attempt limit must be positive")
         self.path = Path(path)
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self.budget_usd = float(budget_usd)
         self.max_api_attempts = int(max_api_attempts)
         self.max_input_tokens = int(max_input_tokens) if max_input_tokens is not None else None
+        self.min_request_interval_s = float(min_request_interval_s)
         with self._locked():
             state = self._read_state()
             if state is None:
@@ -214,6 +314,7 @@ class ExperimentBudget:
     def _empty_state(self) -> dict:
         return {"schema_version": 1, "budget_usd": self.budget_usd,
                 "max_api_attempts": self.max_api_attempts, "max_input_tokens": self.max_input_tokens,
+                "min_request_interval_s": self.min_request_interval_s,
                 "attempts": []}
 
     @contextmanager
@@ -240,6 +341,7 @@ class ExperimentBudget:
                 state.get("budget_usd") != self.budget_usd or
                 state.get("max_api_attempts") != self.max_api_attempts or
                 state.get("max_input_tokens") != self.max_input_tokens or
+                state.get("min_request_interval_s", 0) != self.min_request_interval_s or
                 not isinstance(state.get("attempts"), list)):
             raise ValueError("saved experiment budget settings do not match; refusing to reset budget state")
 
@@ -272,10 +374,42 @@ class ExperimentBudget:
                 "status": "reserved", "input_token_bound": input_token_bound,
                 "output_token_bound": output_token_bound, "reserved_cost_usd": estimate,
                 "estimated_cost_usd": estimate, "usage_tokens_in": None, "usage_tokens_out": None,
+                "request_started_at": None,
                 "estimate_basis": "conservative request reservation; not provider billing",
             })
             self._write_state(state)
         return reservation_id
+
+    def claim_pilot(self, experiment_id: str) -> None:
+        """Allow only one bounded evaluation to claim a project/reset-day ledger."""
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+            if state.get("bounded_pilot_id"):
+                raise BudgetExceededError("bounded project/reset-day ledger is already claimed; refusing another run")
+            state["bounded_pilot_id"] = experiment_id
+            self._write_state(state)
+
+    @contextmanager
+    def request_slot(self, reservation_id: str):
+        """Persist and pace one request start while holding the shared ledger lock."""
+        with self._locked():
+            state = self._read_state()
+            self._validate_state(state)
+            row = self._reservation(state, reservation_id)
+            if row.get("request_started_at") is not None:
+                raise BudgetExceededError("request reservation was already started")
+            prior = [item.get("request_started_at") for item in state["attempts"]
+                     if item.get("request_started_at") is not None]
+            if prior and self.min_request_interval_s:
+                delay = self.min_request_interval_s - (time.time() - max(prior))
+                if delay > 0:
+                    time.sleep(delay)
+            started = time.time()
+            row["request_started_at"] = started
+            row["status"] = "request_started"
+            self._write_state(state)
+            yield started
 
     def settle(self, reservation_id: str, input_tokens: int | None, output_tokens: int | None) -> None:
         with self._locked():
@@ -409,6 +543,7 @@ class BaseLLM:
         self.use_cache = self.settings.use_cache if use_cache is None else use_cache
         self.usage: list[dict] = []
         self.free_tier_attestation = None
+        self.bounded_free_tier_attestation = None
         if self.settings.billing_mode == "gemini_free":
             if self.name != "gemini":
                 raise ConfigError("gemini_free billing mode is valid only for Gemini")
@@ -424,6 +559,20 @@ class BaseLLM:
             if (self.settings.experiment_max_input_tokens !=
                     self.free_tier_attestation["local_input_token_budget"]):
                 raise ConfigError("configured Gemini input-token cap does not match the conservative local budget")
+        elif self.settings.billing_mode == "gemini_bounded_free":
+            if self.name != "gemini":
+                raise ConfigError("gemini_bounded_free billing mode is valid only for Gemini")
+            if not all((self.settings.gemini_bounded_pilot_attestation,
+                        self.settings.experiment_budget_path, self.settings.experiment_budget_usd,
+                        self.settings.experiment_max_api_attempts, self.settings.experiment_max_input_tokens)):
+                raise ConfigError("bounded Gemini mode requires its separate attestation and persistent budgets")
+            self.bounded_free_tier_attestation = validate_gemini_bounded_pilot_attestation(
+                self.settings.gemini_bounded_pilot_attestation, model=self.model,
+                max_api_attempts=self.settings.experiment_max_api_attempts,
+            )
+            if (self.settings.experiment_max_input_tokens !=
+                    self.bounded_free_tier_attestation["local_input_token_ceiling"]):
+                raise ConfigError("bounded Gemini input cap differs from the validated TPM ceiling")
         elif self.settings.billing_mode != "standard":
             raise ConfigError(f"unknown billing mode '{self.settings.billing_mode}'")
         budget_values = (self.settings.experiment_budget_path, self.settings.experiment_budget_usd,
@@ -434,7 +583,8 @@ class BaseLLM:
             ExperimentBudget(self.settings.experiment_budget_path,
                              budget_usd=self.settings.experiment_budget_usd,
                              max_api_attempts=self.settings.experiment_max_api_attempts,
-                             max_input_tokens=self.settings.experiment_max_input_tokens)
+                             max_input_tokens=self.settings.experiment_max_input_tokens,
+                             min_request_interval_s=(15 if self.settings.billing_mode == "gemini_bounded_free" else 0))
             if self.name in PRICED_PROVIDERS and all(value is not None for value in budget_values) else None
         )
 
@@ -464,21 +614,36 @@ class BaseLLM:
             raise BudgetExceededError(
                 f"LLM spend ${spent:.4f} reached the per-run cap ${self.settings.max_cost_usd:.2f} (AA_MAX_COST_USD)")
         last_exc: Exception | None = None
-        max_attempts = 5
+        bounded_pilot = self.settings.billing_mode == "gemini_bounded_free"
+        max_attempts = 1 if bounded_pilot else 5
         for attempt in range(max_attempts):
             reservation_id = None
             if self.experiment_budget is not None:
                 input_bound = max(self.settings.experiment_input_token_floor,
                                   len(system.encode("utf-8")) + len(user.encode("utf-8")))
+                if bounded_pilot:
+                    input_bound += GEMINI_BOUNDED_INPUT_OVERHEAD
                 # Both existing adapters reserve up to three times the logical output limit.
                 reservation_id = self.experiment_budget.reserve(self.model, stage, input_bound, max_tokens * 3)
             try:
                 t0 = time.perf_counter()
-                resp = self._call(system, user, max_tokens, temperature)
+                if bounded_pilot and reservation_id is not None:
+                    with self.experiment_budget.request_slot(reservation_id):
+                        resp = self._call(system, user, max_tokens, temperature)
+                else:
+                    resp = self._call(system, user, max_tokens, temperature)
             except Exception as exc:
                 if reservation_id is not None:
                     self.experiment_budget.fail(reservation_id)
                 last_exc = exc
+                if bounded_pilot:
+                    status_code = next((getattr(exc, attr, None) for attr in
+                                        ("status_code", "http_status", "code")
+                                        if isinstance(getattr(exc, attr, None), int)), None)
+                    failure = "quota/rate-limit response (HTTP 429)" if status_code == 429 else type(exc).__name__
+                    log(logger, "bounded_gemini_attempt_stopped", stage=stage, error=type(exc).__name__,
+                        http_status=status_code)
+                    raise RuntimeError(f"bounded Gemini pilot stopped after {failure}") from None
                 transient = is_transient(exc)
                 log(logger, "llm_retry", stage=stage, attempt=attempt + 1, error=type(exc).__name__,
                     transient=transient)
@@ -497,7 +662,7 @@ class BaseLLM:
                         raise
                     resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
                 resp.paid_tier_equivalent_cost_usd = resp.cost_usd
-                if self.settings.billing_mode == "gemini_free":
+                if self.settings.billing_mode in {"gemini_free", "gemini_bounded_free"}:
                     resp.cost_usd = 0.0
                     resp.billable_cost_usd = 0.0
                 elif self.name == "mock":
@@ -603,8 +768,14 @@ class GeminiLLM(BaseLLM):
         from google.genai import types
 
         retry_options = types.HttpRetryOptions(attempts=1)
-        client = genai.Client(http_options=types.HttpOptions(timeout=TIMEOUT_S * 1000,
-                                                              retry_options=retry_options))
+        client_options = {"http_options": types.HttpOptions(timeout=TIMEOUT_S * 1000,
+                                                              retry_options=retry_options)}
+        if self.settings.billing_mode == "gemini_bounded_free":
+            keys = [os.environ.get(name) for name in KEY_ENV["gemini"] if os.environ.get(name)]
+            if not keys or len(set(keys)) != 1:
+                raise ConfigError("bounded Gemini mode requires one unambiguous active Developer API key")
+            client_options.update(api_key=keys[0], vertexai=False)
+        client = genai.Client(**client_options)
         generation_config = {
             "system_instruction": system,
             "max_output_tokens": max_tokens * 3,  # thinking tokens count against this budget
@@ -811,6 +982,8 @@ def extract_json(text: str) -> dict:
 
 def complete_json(llm: BaseLLM, system: str, user: str, *, stage: str, validate=None, retries: int = 1,
                   max_tokens: int = 4000) -> dict:
+    if llm.settings.billing_mode == "gemini_bounded_free":
+        retries = 0
     prompt, last = user, None
     for _ in range(retries + 1):
         resp = llm.complete(system, prompt, stage=stage, max_tokens=max_tokens)

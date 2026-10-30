@@ -49,8 +49,9 @@ class Settings:
     experiment_max_api_attempts: int | None = None
     experiment_input_token_floor: int = 20_000
     experiment_max_input_tokens: int | None = None
-    billing_mode: str = "standard"  # standard | gemini_free
+    billing_mode: str = "standard"  # standard | gemini_free | gemini_bounded_free
     gemini_free_tier_attestation: Path | None = None
+    gemini_bounded_pilot_attestation: Path | None = None
 
     @property
     def db_path(self) -> Path:

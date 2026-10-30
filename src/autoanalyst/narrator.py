@@ -53,6 +53,8 @@ def narrate(llm: BaseLLM, ledger: FactLedger, issues: list[dict], goal: str, set
         narrative = complete_json(llm, NARRATE_SYSTEM, narrate_prompt(facts_text, issues, goal), stage="narrate",
                                   validate=_validate, max_tokens=5000)
     except LLMFormatError as exc:
+        if settings.billing_mode == "gemini_bounded_free":
+            raise
         log(logger, "narrate_failed", error=str(exc))
         nar = fallback_narrative(ledger)
         rep = verify_narrative(nar, ledger)

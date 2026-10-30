@@ -32,6 +32,7 @@ from autoanalyst.llm import (
     ConfigError,
     ExperimentBudget,
     estimate_cost,
+    validate_gemini_bounded_pilot_attestation,
     validate_gemini_free_tier_attestation,
 )
 from autoanalyst.pipeline import load_run, run_pipeline
@@ -40,6 +41,8 @@ from autoanalyst.verifier import extract_numbers, number_matches
 from .datasets import DATASETS, Insight
 
 FROZEN_ROOT = Path(__file__).with_name("frozen") / "seed0-v1"
+BOUNDED_LEDGER_ROOT = Path(__file__).with_name("results") / ".gemini_bounded_quota"
+BOUNDED_MAX_API_ATTEMPTS = 4
 EXPERIMENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MODEL_WARNINGS = {
     "gpt-5-mini": "OpenAI model documentation marks GPT-5 mini deprecated; confirm availability before a pilot.",
@@ -113,6 +116,12 @@ def validate_pilot_manifest(path: str | Path, *, pricing_as_of: date | None = No
     if manifest.get("execution_authorized") is not False:
         raise ValueError("real-model pilot manifest must remain unauthorized until separately approved")
     return manifest
+
+
+def bounded_quota_ledger_path(project_fingerprint: str, reset_boundary_utc: str) -> Path:
+    """Stable per-project/per-Pacific-reset path shared by bounded pilot attempts."""
+    reset_key = hashlib.sha256(reset_boundary_utc.encode("utf-8")).hexdigest()[:16]
+    return BOUNDED_LEDGER_ROOT / project_fingerprint / f"{reset_key}.json"
 
 
 def narrative_text(nar: dict) -> str:
@@ -397,6 +406,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 experiment_input_token_floor=base.experiment_input_token_floor,
                 billing_mode=base.billing_mode,
                 gemini_free_tier_attestation=base.gemini_free_tier_attestation,
+                gemini_bounded_pilot_attestation=base.gemini_bounded_pilot_attestation,
             )
             run = run_pipeline(source, configured, repair=repair, run_id=run_id)
         except Exception as exc:
@@ -556,6 +566,10 @@ def main(argv=None) -> int:
                     help="recent operator-verified JSON evidence for a non-billing Gemini Free Tier project")
     ap.add_argument("--validate-gemini-free-tier-attestation", action="store_true",
                     help="validate Gemini Free Tier evidence offline and exit")
+    ap.add_argument("--gemini-bounded-pilot-attestation",
+                    help="separate operator-confirmed exclusive-project attestation for one bounded sales pilot")
+    ap.add_argument("--validate-gemini-bounded-pilot-attestation", action="store_true",
+                    help="validate bounded exclusive-project evidence offline and exit")
     ap.add_argument("--assumed-input-tokens", type=int, default=20_000)
     ap.add_argument("--assumed-output-tokens", type=int, default=8_000)
     args = ap.parse_args(argv)
@@ -574,6 +588,15 @@ def main(argv=None) -> int:
         proof = validate_gemini_free_tier_attestation(
             args.gemini_free_tier_attestation, model=args.models or "gemini-3.8-flash",
             max_api_attempts=args.max_api_attempts, input_token_floor=Settings().experiment_input_token_floor,
+        )
+        print(json.dumps({"valid": True, "attestation": proof}, indent=2))
+        return 0
+    if args.validate_gemini_bounded_pilot_attestation:
+        if not args.gemini_bounded_pilot_attestation:
+            raise SystemExit("--validate-gemini-bounded-pilot-attestation requires --gemini-bounded-pilot-attestation")
+        proof = validate_gemini_bounded_pilot_attestation(
+            args.gemini_bounded_pilot_attestation, model=args.models or "",
+            max_api_attempts=args.max_api_attempts,
         )
         print(json.dumps({"valid": True, "attestation": proof}, indent=2))
         return 0
@@ -609,6 +632,39 @@ def main(argv=None) -> int:
         except ConfigError as exc:
             raise SystemExit(str(exc)) from exc
     free_attestation = None
+    bounded_attestation = None
+    bounded_ledger_path = None
+    if args.gemini_free_tier_attestation and args.gemini_bounded_pilot_attestation:
+        raise SystemExit("strict and bounded Gemini attestations are separate modes; select only one")
+    if args.gemini_bounded_pilot_attestation:
+        if (datasets != ["sales"] or providers != ["gemini"] or
+                model_ids.get("gemini") != "gemini-3.6-flash" or args.repeats != 1 or
+                not args.no_ablation or args.continue_budget_from is not None or
+                args.max_api_attempts != BOUNDED_MAX_API_ATTEMPTS):
+            raise SystemExit(
+                "bounded Gemini pilot permits only frozen sales, Gemini 3.6 Flash, one repair-enabled run, "
+                "and exactly four total API attempts"
+            )
+        if not args.experiment_id:
+            raise SystemExit("bounded Gemini pilot requires a new explicit --experiment-id")
+        if args.budget_usd is None or not math.isfinite(args.budget_usd) or args.budget_usd <= 0:
+            raise SystemExit("bounded Gemini pilot requires a positive paid-tier-equivalent --budget-usd")
+        bounded_attestation = validate_gemini_bounded_pilot_attestation(
+            args.gemini_bounded_pilot_attestation, model=model_ids["gemini"],
+            max_api_attempts=args.max_api_attempts,
+        )
+        frozen_sales = _frozen_metadata("sales")
+        sales_path = FROZEN_ROOT / frozen_sales["file"]
+        if hashlib.sha256(sales_path.read_bytes()).hexdigest() != frozen_sales["sha256"]:
+            raise SystemExit("frozen sales dataset hash changed; refusing bounded Gemini pilot")
+        bounded_ledger_path = bounded_quota_ledger_path(
+            bounded_attestation["project_fingerprint"], bounded_attestation["reset_boundary_utc"],
+        )
+        base = replace(
+            base, billing_mode="gemini_bounded_free",
+            gemini_bounded_pilot_attestation=Path(args.gemini_bounded_pilot_attestation),
+            experiment_max_input_tokens=bounded_attestation["local_input_token_ceiling"],
+        )
     if args.gemini_free_tier_attestation:
         if (datasets != ["sales"] or providers != ["gemini"] or
                 model_ids.get("gemini") not in GEMINI_FREE_TIER_MODELS or args.repeats != 1 or
@@ -666,30 +722,47 @@ def main(argv=None) -> int:
                      "concurrency": 1},
         "billing_mode": base.billing_mode,
         "billing_note": ("billable cost is estimated at $0 only conditional on the attested non-billing project; "
-                         "paid_tier_equivalent_cost_usd is the paid-rate comparison estimate") if free_attestation else None,
+                         "paid_tier_equivalent_cost_usd is the paid-rate comparison estimate")
+                        if free_attestation or bounded_attestation else None,
+        "bounded_pilot_assumptions": (bounded_attestation if bounded_attestation else None),
+        "bounded_pilot_ledger": (str(bounded_ledger_path) if bounded_ledger_path else None),
         "manual_minutes": manual,
         "status": "running",
     }
     _atomic_text(out / "experiment.json", json.dumps(experiment, indent=2) + "\n")
     if real_providers:
-        base = replace(base, experiment_budget_path=out / "budget.json", experiment_budget_usd=args.budget_usd,
+        budget_path = bounded_ledger_path if bounded_attestation else out / "budget.json"
+        base = replace(base, experiment_budget_path=budget_path, experiment_budget_usd=args.budget_usd,
                        experiment_max_api_attempts=args.max_api_attempts)
-        budget = ExperimentBudget(base.experiment_budget_path if not args.continue_budget_from
-                                  else args.continue_budget_from,
-                                  budget_usd=base.experiment_budget_usd,
-                                  max_api_attempts=base.experiment_max_api_attempts,
-                                  max_input_tokens=base.experiment_max_input_tokens)
-        if args.continue_budget_from:
-            budget.copy_to(base.experiment_budget_path)
+        if bounded_attestation:
+            budget = ExperimentBudget(
+                base.experiment_budget_path, budget_usd=base.experiment_budget_usd,
+                max_api_attempts=base.experiment_max_api_attempts,
+                max_input_tokens=base.experiment_max_input_tokens, min_request_interval_s=15,
+            )
+            budget.claim_pilot(out.name)
+            experiment["bounded_pilot_id"] = out.name
+            experiment["budget_state"] = str(bounded_ledger_path)
+            _atomic_text(out / "experiment.json", json.dumps(experiment, indent=2) + "\n")
+            _atomic_text(out / "budget.json", json.dumps(budget.snapshot(), indent=2) + "\n")
         else:
-            ExperimentBudget(base.experiment_budget_path, budget_usd=base.experiment_budget_usd,
-                             max_api_attempts=base.experiment_max_api_attempts,
-                             max_input_tokens=base.experiment_max_input_tokens)
-        experiment["budget_continued_from"] = args.continue_budget_from
+            budget = ExperimentBudget(base.experiment_budget_path if not args.continue_budget_from
+                                      else args.continue_budget_from,
+                                      budget_usd=base.experiment_budget_usd,
+                                      max_api_attempts=base.experiment_max_api_attempts,
+                                      max_input_tokens=base.experiment_max_input_tokens)
+            if args.continue_budget_from:
+                budget.copy_to(base.experiment_budget_path)
+            experiment["budget_continued_from"] = args.continue_budget_from
         if free_attestation:
             experiment["gemini_free_tier_attestation"] = {
                 "sha256": hashlib.sha256(Path(args.gemini_free_tier_attestation).read_bytes()).hexdigest(),
                 **free_attestation,
+            }
+        if bounded_attestation:
+            experiment["gemini_bounded_pilot_attestation"] = {
+                "sha256": hashlib.sha256(Path(args.gemini_bounded_pilot_attestation).read_bytes()).hexdigest(),
+                **bounded_attestation,
             }
     from .hallucination_eval import DATASET as labeled_cases_path
     from .hallucination_eval import evaluate as evaluate_labeled_cases
@@ -708,6 +781,8 @@ def main(argv=None) -> int:
             rows[existing] = row.copy()
         persist_attempt(out, row)
         _write_summary(out, rows, datasets, manual)
+        if bounded_attestation and real_providers:
+            _atomic_text(out / "budget.json", json.dumps(budget.snapshot(), indent=2) + "\n")
 
     stopped_on_failure = False
     for dataset, provider, model, repair, repeat in itertools.product(
@@ -726,7 +801,9 @@ def main(argv=None) -> int:
     experiment["status"] = "stopped_on_failure" if stopped_on_failure else "completed"
     experiment["finished_at"] = datetime.now(timezone.utc).isoformat()
     if real_providers:
-        experiment["budget_state"] = "budget.json"
+        experiment["budget_state"] = str(bounded_ledger_path) if bounded_attestation else "budget.json"
+        if bounded_attestation:
+            _atomic_text(out / "budget.json", json.dumps(budget.snapshot(), indent=2) + "\n")
     _atomic_text(out / "experiment.json", json.dumps(experiment, indent=2) + "\n")
 
     print(f"\nWrote {out / 'results.csv'} and {out / 'results.md'}")
