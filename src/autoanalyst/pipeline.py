@@ -4,6 +4,7 @@ verify/repair -> review routing -> report. Data lands in bronze/silver/gold laye
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import time
 import uuid
@@ -186,6 +187,24 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
         http_status = getattr(exc, "http_status", None)
         if isinstance(http_status, int) and not isinstance(http_status, bool) and 100 <= http_status <= 599:
             failure["http_status"] = http_status
+        step_failure = getattr(exc, "step_failure", None)
+        if isinstance(step_failure, dict):
+            step_id = step_failure.get("step_id")
+            error_category = step_failure.get("error_category")
+            safe_type = step_failure.get("safe_exception_type")
+            categories = {"sandbox_blocked", "sandbox_timeout", "invalid_generated_code",
+                          "sandbox_execution_failure"}
+            if isinstance(step_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", step_id):
+                failure["step_failure"] = {
+                    "step_id": step_id,
+                    "error_category": (error_category if isinstance(error_category, str) and
+                                        error_category in categories else "sandbox_execution_failure"),
+                    "safe_exception_type": (safe_type if isinstance(safe_type, str) and
+                                            re.fullmatch(r"[A-Z][A-Za-z0-9_]{0,63}", safe_type) else None),
+                    "sandbox_blocked": step_failure.get("sandbox_blocked") is True,
+                    "repair_attempted": step_failure.get("repair_attempted") is True,
+                    "provider_repair_failed": step_failure.get("provider_repair_failed") is True,
+                }
         if timings:
             failure["stage_timings"] = timings
         if llm is not None:

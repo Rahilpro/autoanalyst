@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from autoanalyst import store
 from autoanalyst.config import Settings
 from autoanalyst.llm import (
     GEMINI_FREE_TIER_MODELS,
@@ -365,7 +366,7 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
                 "status": None, "needs_review": None, "latency_s": None, "input_tokens": None,
                 "output_tokens": None, "cost_usd": None, "failure_type": None,
                 "failure_stage": None, "failure_category": None, "failure_http_status": None,
-                "stage_timings": "{}"})
+                "step_failure_diagnostics": "{}", "stage_timings": "{}"})
     return row
 
 
@@ -423,7 +424,19 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 failed_run = None
             failed_run = failed_run or {}
             failure = failed_run.get("failure", {})
+            if not failure and configured is not None and configured.db_path.is_file():
+                try:
+                    db_run = store.get_run(configured.db_path, run_id)
+                    db_meta = json.loads(db_run.get("meta_json") or "{}") if db_run else {}
+                    failure = db_meta.get("failure", {})
+                except (OSError, ValueError, TypeError):
+                    failure = {}
             usage = failure.get("usage", {})
+            step_failure = failure.get("step_failure", {})
+            diagnostic_keys = ("step_id", "error_category", "safe_exception_type", "sandbox_blocked",
+                               "repair_attempted", "provider_repair_failed")
+            diagnostics = ({key: step_failure[key] for key in diagnostic_keys if key in step_failure}
+                           if isinstance(step_failure, dict) else {})
             row.update({
                 "finished_at": datetime.now(timezone.utc).isoformat(), "status": "failed", "needs_review": None,
                 "latency_s": round(elapsed, 3), "input_tokens": usage.get("input_tokens"),
@@ -435,6 +448,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 "failure_stage": failure.get("stage", "pipeline" if configured is not None else "setup"),
                 "failure_http_status": failure.get("http_status", getattr(exc, "http_status", None)),
                 "failure_category": _failure_category(exc),
+                "step_failure_diagnostics": json.dumps(diagnostics, sort_keys=True),
             })
             if configured is not None and configured.experiment_budget_path:
                 budget_state = ExperimentBudget(
@@ -803,7 +817,7 @@ def main(argv=None) -> int:
         coverage_text = f"{coverage:.2f}" if coverage is not None else "n/a"
         print(f"{dataset:10s} {provider:11s} repair={str(repair):5s} rep={repeat} "
               f"coverage={coverage_text} status={row['status']}")
-        if provider.split(":", 1)[0] in PRICED_PROVIDERS and row["status"] == "failed":
+        if row["status"] == "failed":
             stopped_on_failure = True
             break
 

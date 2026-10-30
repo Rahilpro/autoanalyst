@@ -646,6 +646,7 @@ class BaseLLM:
                     safe_error = RuntimeError(f"bounded Gemini pilot stopped after {failure}")
                     if status_code is not None:
                         safe_error.http_status = status_code
+                    safe_error.provider_request_failed = True
                     raise safe_error from None
                 transient = is_transient(exc)
                 log(logger, "llm_retry", stage=stage, attempt=attempt + 1, error=type(exc).__name__,

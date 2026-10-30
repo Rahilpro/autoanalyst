@@ -7,6 +7,7 @@ from eval.datasets import make_dataset
 from eval.run_eval import (
     create_experiment_dir,
     estimate_experiment_budget,
+    main,
     persist_attempt,
     run_condition,
     run_metrics,
@@ -14,6 +15,7 @@ from eval.run_eval import (
     summarise,
 )
 
+from autoanalyst import store
 from autoanalyst.config import Settings
 from autoanalyst.llm import ExperimentBudget
 from autoanalyst.pipeline import read_table
@@ -107,19 +109,22 @@ def test_bounded_failure_persists_503_row_and_reopens_shared_ledger(tmp_path, mo
     )
     provider_failure = RuntimeError("bounded Gemini pilot stopped after HTTP 503; raw body SECRET_SENTINEL")
     provider_failure.http_status = 503
+    provider_failure.provider_request_failed = True
 
     def fail_pipeline(_source, configured, *, repair, run_id):
         assert repair is True
-        gold = configured.data_dir / "gold" / run_id
-        gold.mkdir(parents=True)
-        (gold / "run.json").write_text(json.dumps({
-            "status": "failed",
-            "failure": {
+        store.save_run(configured.db_path, {
+            "run_id": run_id, "dataset": "sales.csv", "provider": "gemini",
+            "model": "gemini-3.6-flash", "status": "failed",
+            "meta": {"failure": {
                 "error_type": "RuntimeError", "stage": "execute", "http_status": 503,
                 "usage": {"calls": 1, "input_tokens": 1_331, "output_tokens": 3_895},
                 "stage_timings": {"plan": 0.2, "execute": 3.0},
-            },
-        }))
+                "step_failure": {"step_id": "S4", "error_category": "sandbox_execution_failure",
+                                 "safe_exception_type": "KeyError", "sandbox_blocked": False,
+                                 "repair_attempted": True, "provider_repair_failed": True},
+            }},
+        })
         raise provider_failure
 
     monkeypatch.setattr("eval.run_eval.run_pipeline", fail_pipeline)
@@ -141,12 +146,38 @@ def test_bounded_failure_persists_503_row_and_reopens_shared_ledger(tmp_path, mo
     assert row["failure_stage"] == "execute"
     assert row["failure_http_status"] == 503
     assert row["failure_category"] == "provider_unavailable"
+    assert json.loads(row["step_failure_diagnostics"])["step_id"] == "S4"
     assert row["budget_api_attempts"] == snapshot["api_attempts"] == 2
     assert row["budget_input_tokens_reserved"] == snapshot["input_tokens_reserved"] == 42_048
     assert [attempt["status"] for attempt in snapshot["attempts"]] == [
         "completed_usage_estimate", "failed_usage_unknown",
     ]
     assert "SECRET_SENTINEL" not in (out / "results.csv").read_text()
+
+
+def test_mock_pipeline_failure_is_terminal_and_saved_in_experiment(tmp_path, monkeypatch):
+    monkeypatch.setattr(Settings, "from_env", classmethod(
+        lambda _cls: Settings(provider="mock", data_dir=tmp_path / "lake", cache_dir=tmp_path / "cache",
+                              use_cache=False),
+    ))
+
+    def fail_pipeline(*_args, **_kwargs):
+        raise RuntimeError("synthetic offline failure")
+
+    monkeypatch.setattr("eval.run_eval.run_pipeline", fail_pipeline)
+    experiment_id = "offline-mock-failure"
+    assert main([
+        "--datasets", "sales", "--providers", "mock", "--models", "mock-analyst-1",
+        "--repeats", "1", "--no-ablation", "--out", str(tmp_path),
+        "--experiment-id", experiment_id,
+    ]) == 0
+    out = tmp_path / experiment_id
+    experiment = json.loads((out / "experiment.json").read_text())
+    row = pd.read_csv(out / "results.csv").iloc[0]
+    assert experiment["status"] == "stopped_on_failure"
+    assert row["status"] == "failed"
+    assert row["failure_type"] == "RuntimeError"
+    assert "synthetic offline failure" not in (out / "results.csv").read_text()
 
 
 def test_run_artifact_setup_failure_is_persisted_as_failed(tmp_path):

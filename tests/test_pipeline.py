@@ -89,6 +89,8 @@ def test_malicious_plan_is_blocked_and_never_repaired(sales_csv, settings):
     run = run_pipeline(sales_csv, settings, llm=llm)
     step = run["steps"][0]
     assert not step["ok"] and "blocked by static check" in step["error"] and step["attempts"] == 1
+    assert step["diagnostics"]["sandbox_blocked"] is True
+    assert step["diagnostics"]["repair_attempted"] is False
     assert run["status"] == "pending_review"
     assert not any("<task>repair_code</task>" in p for p in llm.prompts)
 
@@ -99,6 +101,12 @@ def test_broken_code_is_repaired_once(sales_csv, settings):
                        "narrate": lambda u: {"summary": "s", "findings": [{"headline": "h", "text": "Rows: 400.", "fact_ids": []}]}})
     run = run_pipeline(sales_csv, settings, llm=llm)
     assert run["steps"][0]["ok"] and run["steps"][0]["attempts"] == 2
+    diagnostic = run["steps"][0]["diagnostics"]
+    assert diagnostic["step_id"] == "S1"
+    assert diagnostic["error_category"] == "sandbox_execution_failure"
+    assert diagnostic["safe_exception_type"] == "KeyError"
+    assert diagnostic["repair_attempted"] is True
+    assert diagnostic["provider_repair_failed"] is False
 
 
 def test_garbage_llm_output_falls_back_gracefully(sales_csv, settings):
@@ -161,8 +169,100 @@ def test_s4_sandbox_failure_and_repair_503_are_persisted_safely(sales_csv, setti
     assert executed == ["S1", "S2", "S3", "S4"]
     assert stored["status"] == "failed"
     assert failure["stage"] == "execute" and failure["http_status"] == 503
+    assert failure["step_failure"] == {
+        "step_id": "S4", "error_category": "sandbox_execution_failure",
+        "safe_exception_type": "KeyError", "sandbox_blocked": False,
+        "repair_attempted": True, "provider_repair_failed": True,
+    }
     assert "SECRET_SENTINEL" not in stored["meta_json"]
     assert store.get_audit(settings.db_path, run_id)[-1]["action"] == "run_failed"
+
+
+def test_repair_provider_failure_carries_only_sanitized_step_diagnostics(settings, monkeypatch):
+    from dataclasses import replace
+
+    from autoanalyst.analysis import execute_steps
+    from autoanalyst.facts import FactLedger
+    from autoanalyst.sandbox import SandboxResult
+
+    configured = replace(settings, billing_mode="gemini_bounded_free")
+    monkeypatch.setattr("autoanalyst.analysis.run_code", lambda *_args, **_kwargs: SandboxResult(
+        False, error="KeyError: sensitive-row-value-291", duration_s=0.01,
+    ))
+
+    class ProviderFailure:
+        usage = []
+        settings = configured
+
+        def complete(self, *_args, **_kwargs):
+            error = RuntimeError("bounded Gemini pilot stopped after HTTP 503")
+            error.http_status = 503
+            error.provider_request_failed = True
+            raise error
+
+    with pytest.raises(RuntimeError) as failure:
+        execute_steps(
+            [{"id": "S4", "title": "test", "code": "bad code"}],
+            "unused.parquet", FactLedger(), ProviderFailure(), {"columns": []}, configured,
+        )
+    assert failure.value.step_failure == {
+        "step_id": "S4", "error_category": "sandbox_execution_failure",
+        "safe_exception_type": "KeyError", "sandbox_blocked": False,
+        "repair_attempted": True, "provider_repair_failed": True,
+    }
+    assert "sensitive-row-value-291" not in json.dumps(failure.value.step_failure)
+
+
+def test_unrepaired_sandbox_error_summary_omits_raw_exception_payload(settings, monkeypatch):
+    from dataclasses import replace
+
+    from autoanalyst.analysis import execute_steps
+    from autoanalyst.facts import FactLedger
+    from autoanalyst.sandbox import SandboxResult
+
+    configured = replace(settings, max_step_repairs=0)
+    monkeypatch.setattr("autoanalyst.analysis.run_code", lambda *_args, **_kwargs: SandboxResult(
+        False, error="KeyError: private-cell-value-992", duration_s=0.01,
+    ))
+    outcome = execute_steps(
+        [{"id": "S2", "title": "sensitive test", "code": "bad"}],
+        "unused.parquet", FactLedger(), object(), {"columns": []}, configured,
+    )[0]
+    assert outcome.error == "KeyError: sandbox execution failed"
+    assert "private-cell-value-992" not in json.dumps(outcome.to_dict())
+
+
+def test_code_repair_prompt_uses_sanitized_sandbox_error(settings, monkeypatch):
+    from autoanalyst.analysis import execute_steps
+    from autoanalyst.facts import FactLedger
+    from autoanalyst.llm import LLMResponse
+    from autoanalyst.sandbox import SandboxResult
+
+    results = iter([
+        SandboxResult(False, error="KeyError: sensitive-cell-value-154", duration_s=0.01),
+        SandboxResult(True, result={"count": 1}, duration_s=0.01),
+    ])
+    monkeypatch.setattr("autoanalyst.analysis.run_code", lambda *_args, **_kwargs: next(results))
+
+    class Repair:
+        usage = []
+
+        def __init__(self):
+            self.settings = settings
+            self.prompts = []
+
+        def complete(self, _system, user, **_kwargs):
+            self.prompts.append(user)
+            return LLMResponse(json.dumps({"code": "RESULT={'count': 1}"}))
+
+    llm = Repair()
+    outcome = execute_steps(
+        [{"id": "S1", "title": "count", "code": "RESULT={'x': df['missing'].sum()}"}],
+        "unused.parquet", FactLedger(), llm, {"columns": []}, settings,
+    )[0]
+    assert outcome.ok and outcome.diagnostics["repair_attempted"] is True
+    assert "KeyError: sandbox execution failed" in llm.prompts[0]
+    assert "sensitive-cell-value-154" not in llm.prompts[0]
 
 
 def test_report_failure_marks_manifest_failed_without_leaking_exception(sales_csv, settings, monkeypatch, caplog):
