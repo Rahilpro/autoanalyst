@@ -53,8 +53,13 @@ PRICE_VALID_THROUGH = {
 }
 
 
-def validate_pilot_manifest(path: str | Path) -> dict:
-    """Offline validation only: bind proposed settings to the frozen input and known prices."""
+def validate_pilot_manifest(path: str | Path, *, pricing_as_of: date | None = None) -> dict:
+    """Validate a pilot snapshot; by default require pricing verification for today.
+
+    ``pricing_as_of`` is for historical integrity checks only. Operational
+    preflight leaves it unset so stale pricing evidence cannot authorize a run.
+    """
+    pricing_reference_date = pricing_as_of or date.today()
     manifest = json.loads(Path(path).read_text(encoding="utf-8"))
     if manifest.get("executed") is not False:
         raise ValueError("pilot manifest must remain marked executed=false")
@@ -94,9 +99,13 @@ def validate_pilot_manifest(path: str | Path) -> dict:
             valid_through = date.fromisoformat(expiry_text) if expiry_text else None
         except (TypeError, ValueError):
             raise ValueError(f"pricing verification date/expiry invalid for {model_id}") from None
-        if recorded != expected or verified_on != date.today():
-            raise ValueError(f"pricing snapshot missing or differs from local price table for {model_id}")
-        if valid_through is not None and date.today() > valid_through:
+        if recorded != expected:
+            raise ValueError(f"pricing snapshot differs from local price table for {model_id}")
+        if verified_on != pricing_reference_date:
+            if pricing_as_of is None:
+                raise ValueError(f"pricing verification date is not current for {model_id}")
+            raise ValueError(f"pricing verification date does not match historical snapshot date for {model_id}")
+        if valid_through is not None and pricing_reference_date > valid_through:
             raise ValueError(f"pricing snapshot expired for {model_id}; verify current price before pilot")
         providers.add(provider)
     if providers != {"openai", "gemini"}:

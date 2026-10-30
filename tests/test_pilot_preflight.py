@@ -105,11 +105,17 @@ def test_base_llm_counts_retries_as_separate_budgeted_api_attempts(tmp_path, mon
 
 
 def test_pilot_manifest_matches_frozen_input_prices_and_one_run_each():
-    pilot = validate_pilot_manifest("eval/pilots/week6-3a-sales.json")
+    from datetime import date
+    from pathlib import Path
+
+    source = json.loads(Path("eval/pilots/week6-3a-sales.json").read_text(encoding="utf-8"))
+    recorded_date = date.fromisoformat(source["models"][0]["pricing_verified_at"])
+    pilot = validate_pilot_manifest("eval/pilots/week6-3a-sales.json", pricing_as_of=recorded_date)
     assert pilot["executed"] is False
     assert pilot["repeat_count_per_model"] == 1
     assert pilot["concurrency"] == 1
     assert {item["provider"] for item in pilot["models"]} == {"openai", "gemini"}
+    assert all(item["pricing_verified_at"] == recorded_date.isoformat() for item in pilot["models"])
 
 
 def test_pilot_manifest_rejects_changed_frozen_hash(tmp_path):
@@ -125,14 +131,34 @@ def test_pilot_manifest_rejects_changed_frozen_hash(tmp_path):
 
 
 def test_pilot_manifest_rejects_stale_pricing_snapshot(tmp_path):
+    from datetime import date, timedelta
     from pathlib import Path
 
     data = json.loads(Path("eval/pilots/week6-3a-sales.json").read_text())
-    data["models"][0]["pricing_verified_at"] = "2020-01-01"
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    data["models"][0]["pricing_verified_at"] = yesterday
     bad = tmp_path / "stale.json"
     bad.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="differs from local price table"):
+    with pytest.raises(ValueError, match="pricing verification date is not current"):
         validate_pilot_manifest(bad)
+
+
+def test_historical_pricing_validation_does_not_relax_operational_freshness(tmp_path):
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    data = json.loads(Path("eval/pilots/week6-3a-sales.json").read_text())
+    old_date = (date.today() - timedelta(days=1)).isoformat()
+    for candidate in data["models"]:
+        candidate["pricing_verified_at"] = old_date
+    historical = tmp_path / "historical.json"
+    historical.write_text(json.dumps(data))
+
+    # Historical integrity can be checked against its documented snapshot date.
+    assert validate_pilot_manifest(historical, pricing_as_of=date.fromisoformat(old_date))
+    # The normal operational path still requires verification today.
+    with pytest.raises(ValueError, match="pricing verification date is not current"):
+        validate_pilot_manifest(historical)
 
 
 def test_real_evaluation_requires_explicit_budget_and_blocks_deprecated_default(tmp_path):
