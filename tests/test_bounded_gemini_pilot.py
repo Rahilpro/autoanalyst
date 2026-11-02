@@ -71,6 +71,41 @@ def test_bounded_attestation_is_separate_from_usage_telemetry(tmp_path):
     assert "remaining_quota" not in validated
 
 
+def test_http_503_retains_unknown_usage_and_only_budget_reservations(tmp_path):
+    attestation_path = tmp_path / "attestation.json"
+    attestation_path.write_text(json.dumps(bounded_attestation()))
+    settings = Settings(
+        provider="gemini", model="gemini-3.6-flash", data_dir=tmp_path / "lake",
+        cache_dir=tmp_path / "cache", use_cache=False, billing_mode="gemini_bounded_free",
+        gemini_bounded_pilot_attestation=attestation_path,
+        experiment_budget_path=tmp_path / "shared-budget.json", experiment_budget_usd=10,
+        experiment_max_api_attempts=4, experiment_max_input_tokens=84_096,
+    )
+
+    class ProviderUnavailable(BaseLLM):
+        name = "gemini"
+
+        def _call(self, *_args):
+            error = RuntimeError("HTTP 503")
+            error.http_status = 503
+            raise error
+
+    llm = ProviderUnavailable("gemini-3.6-flash", settings)
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        llm.complete("system", "user", stage="plan", max_tokens=6000)
+
+    totals = llm.totals()
+    ledger = llm.experiment_budget.snapshot()
+    assert totals["usage_status"] == "unknown" and totals["usage_complete"] is False
+    assert totals["provider_request_attempts"] == 1 and totals["unknown_usage_calls"] == 1
+    assert totals["input_tokens"] is None and totals["output_tokens"] is None
+    assert totals["cost_usd"] is None and totals["paid_tier_equivalent_cost_usd"] is None
+    assert totals["billable_cost_usd"] is None
+    assert ledger["attempts"][0]["status"] == "failed_usage_unknown"
+    assert ledger["attempts"][0]["input_token_bound"] > 0
+    assert ledger["attempts"][0]["estimated_cost_usd"] > 0
+
+
 @pytest.mark.parametrize(("field", "value", "message"), [
     ("project_billing_enabled", True, "billing must be disabled"),
     ("exclusive_use_confirmed", False, "exclusive project use"),

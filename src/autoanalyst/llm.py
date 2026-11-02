@@ -449,6 +449,7 @@ class ExperimentBudget:
             self._validate_state(state)
         return {**state, "api_attempts": len(state["attempts"]),
                 "input_tokens_reserved": sum(int(item["input_token_bound"]) for item in state["attempts"]),
+                "output_tokens_reserved": sum(int(item["output_token_bound"]) for item in state["attempts"]),
                 "estimated_spend_usd": round(sum(float(item["estimated_cost_usd"])
                                                    for item in state["attempts"]), 8),
                 "remaining_estimate_usd": round(self.budget_usd - sum(float(item["estimated_cost_usd"])
@@ -542,6 +543,8 @@ class BaseLLM:
         self.settings = settings or Settings()
         self.use_cache = self.settings.use_cache if use_cache is None else use_cache
         self.usage: list[dict] = []
+        self.provider_request_attempts = 0
+        self.unknown_usage_calls = 0
         self.free_tier_attestation = None
         self.bounded_free_tier_attestation = None
         if self.settings.billing_mode == "gemini_free":
@@ -618,6 +621,7 @@ class BaseLLM:
         max_attempts = 1 if bounded_pilot else 5
         for attempt in range(max_attempts):
             reservation_id = None
+            request_started = False
             if self.experiment_budget is not None:
                 input_bound = max(self.settings.experiment_input_token_floor,
                                   len(system.encode("utf-8")) + len(user.encode("utf-8")))
@@ -629,10 +633,16 @@ class BaseLLM:
                 t0 = time.perf_counter()
                 if bounded_pilot and reservation_id is not None:
                     with self.experiment_budget.request_slot(reservation_id):
+                        request_started = True
+                        self.provider_request_attempts += 1
                         resp = self._call(system, user, max_tokens, temperature)
                 else:
+                    request_started = True
+                    self.provider_request_attempts += 1
                     resp = self._call(system, user, max_tokens, temperature)
             except Exception as exc:
+                if request_started:
+                    self.unknown_usage_calls += 1
                 if reservation_id is not None:
                     self.experiment_budget.fail(reservation_id)
                 last_exc = exc
@@ -659,18 +669,23 @@ class BaseLLM:
             else:
                 resp.latency_s = time.perf_counter() - t0
                 resp.model = self.model
-                try:
-                    resp.cost_usd = estimate_cost(self.model, resp.input_tokens, resp.output_tokens)
-                except ConfigError:
-                    if self.name in PRICED_PROVIDERS:
-                        raise
-                    resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
-                resp.paid_tier_equivalent_cost_usd = resp.cost_usd
-                if self.settings.billing_mode in {"gemini_free", "gemini_bounded_free"}:
-                    resp.cost_usd = 0.0
-                    resp.billable_cost_usd = 0.0
-                elif self.name == "mock":
-                    resp.billable_cost_usd = 0.0
+                if resp.input_tokens is None or resp.output_tokens is None:
+                    resp.cost_usd = None
+                    resp.paid_tier_equivalent_cost_usd = None
+                    resp.billable_cost_usd = None
+                else:
+                    try:
+                        resp.cost_usd = estimate_cost(self.model, resp.input_tokens, resp.output_tokens)
+                    except ConfigError:
+                        if self.name in PRICED_PROVIDERS:
+                            raise
+                        resp.cost_usd = 0.0  # test/custom adapters do not represent billable providers
+                    resp.paid_tier_equivalent_cost_usd = resp.cost_usd
+                    if self.settings.billing_mode in {"gemini_free", "gemini_bounded_free"}:
+                        resp.cost_usd = 0.0
+                        resp.billable_cost_usd = 0.0
+                    elif self.name == "mock":
+                        resp.billable_cost_usd = 0.0
                 if reservation_id is not None:
                     self.experiment_budget.settle(reservation_id, resp.input_tokens, resp.output_tokens)
                 break
@@ -684,6 +699,8 @@ class BaseLLM:
         return resp
 
     def _record(self, stage: str, r: LLMResponse) -> None:
+        if r.input_tokens is None or r.output_tokens is None:
+            self.unknown_usage_calls += 1
         self.usage.append(
             {
                 "stage": stage,
@@ -699,19 +716,51 @@ class BaseLLM:
             }
         )
         log(logger, "llm_call", stage=stage, model=self.model, tokens_in=r.input_tokens,
-            tokens_out=r.output_tokens, cost_usd=round(r.cost_usd, 6),
-            paid_tier_equivalent_cost_usd=round(self.usage[-1]["paid_tier_equivalent_cost_usd"], 6),
+            tokens_out=r.output_tokens, cost_usd=round(r.cost_usd, 6) if r.cost_usd is not None else None,
+            paid_tier_equivalent_cost_usd=(round(self.usage[-1]["paid_tier_equivalent_cost_usd"], 6)
+                                           if self.usage[-1]["paid_tier_equivalent_cost_usd"] is not None else None),
             billable_cost_usd=r.billable_cost_usd, cached=r.cached)
 
     def totals(self) -> dict:
+        measured = [u for u in self.usage if u["input_tokens"] is not None and u["output_tokens"] is not None]
+        unknown_calls = self.unknown_usage_calls
+        complete = unknown_calls == 0
+        status = ("not_requested" if self.provider_request_attempts == 0 and not self.usage else
+                  "complete" if complete else "incomplete" if measured else "unknown")
+        measured_input = sum(u["input_tokens"] for u in measured)
+        measured_output = sum(u["output_tokens"] for u in measured)
+
+        def measured_sum(key: str) -> float | None:
+            values = [u[key] for u in measured if u.get(key) is not None]
+            return round(sum(values), 8) if len(values) == len(measured) else None
+
         return {
             "calls": len(self.usage),
-            "input_tokens": sum(u["input_tokens"] for u in self.usage),
-            "output_tokens": sum(u["output_tokens"] for u in self.usage),
-            "cost_usd": round(sum(u["cost_usd"] for u in self.usage), 8),
-            "paid_tier_equivalent_cost_usd": round(sum(u["paid_tier_equivalent_cost_usd"] for u in self.usage), 8),
-            "billable_cost_usd": (round(sum(u["billable_cost_usd"] for u in self.usage), 8)
-                                  if all(u["billable_cost_usd"] is not None for u in self.usage) else None),
+            "provider_request_attempts": self.provider_request_attempts,
+            "unknown_usage_calls": unknown_calls,
+            "usage_status": status,
+            "usage_complete": complete,
+            "input_tokens": (sum(u["input_tokens"] for u in self.usage) if complete else None),
+            "output_tokens": (sum(u["output_tokens"] for u in self.usage) if complete else None),
+            "measured_input_tokens": measured_input,
+            "measured_output_tokens": measured_output,
+            "cost_usd": measured_sum("cost_usd") if complete else None,
+            "measured_cost_usd": measured_sum("cost_usd"),
+            "paid_tier_equivalent_cost_usd": measured_sum("paid_tier_equivalent_cost_usd") if complete else None,
+            "measured_paid_tier_equivalent_cost_usd": measured_sum("paid_tier_equivalent_cost_usd"),
+            "billable_cost_usd": (measured_sum("billable_cost_usd") if complete else None),
+            "billable_cost_status": ("unknown_usage" if not complete else
+                                     "not_requested" if status == "not_requested" else
+                                     "free_tier_rate" if self.settings.billing_mode in
+                                     {"gemini_free", "gemini_bounded_free"} else
+                                     "mock_zero_rate" if self.name == "mock" else
+                                     "not_provider_confirmed"),
+            "cost_estimate_status": ("unknown" if not complete else
+                                     "not_requested" if status == "not_requested" else
+                                     "estimated_from_measured_usage"),
+            "estimated_cost_usd": measured_sum("cost_usd") if complete else None,
+            "confirmed_billable_cost_usd": None,
+            "provider_invoice_cost_usd": None,
             "latency_s": round(sum(u["latency_s"] for u in self.usage), 3),
         }
 

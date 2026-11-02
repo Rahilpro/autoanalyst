@@ -156,8 +156,14 @@ def test_s4_sandbox_failure_and_repair_503_are_persisted_safely(sales_csv, setti
             raise error
 
         def totals(self):
-            return {"calls": 1, "input_tokens": 25, "output_tokens": 0, "cost_usd": 0,
-                    "paid_tier_equivalent_cost_usd": 0, "billable_cost_usd": None, "latency_s": 0}
+            return {"calls": 0, "provider_request_attempts": 1, "unknown_usage_calls": 1,
+                    "usage_status": "unknown", "usage_complete": False,
+                    "input_tokens": None, "output_tokens": None, "measured_input_tokens": 0,
+                    "measured_output_tokens": 0, "cost_usd": None, "estimated_cost_usd": None,
+                    "paid_tier_equivalent_cost_usd": None, "billable_cost_usd": None,
+                    "confirmed_billable_cost_usd": None, "billable_cost_status": "unknown_usage",
+                    "cost_estimate_status": "unknown", "provider_invoice_cost_usd": None,
+                    "latency_s": 0}
 
     run_id = "bounded-s4-repair-503"
     with pytest.raises(RuntimeError, match="HTTP 503"):
@@ -176,6 +182,8 @@ def test_s4_sandbox_failure_and_repair_503_are_persisted_safely(sales_csv, setti
     }
     assert "SECRET_SENTINEL" not in stored["meta_json"]
     assert store.get_audit(settings.db_path, run_id)[-1]["action"] == "run_failed"
+    assert stored["tokens_in"] is None and stored["tokens_out"] is None and stored["cost_usd"] is None
+    assert metadata["failure"]["usage"]["usage_status"] == "unknown"
 
 
 def test_repair_provider_failure_carries_only_sanitized_step_diagnostics(settings, monkeypatch):

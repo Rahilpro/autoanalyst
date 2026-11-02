@@ -364,7 +364,16 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
     row.update(run_metrics({}))
     row.update({"numbers_checked": None, "insight_coverage": None, "covered": [], "missed": [],
                 "status": None, "needs_review": None, "latency_s": None, "input_tokens": None,
-                "output_tokens": None, "cost_usd": None, "failure_type": None,
+                "output_tokens": None, "measured_input_tokens": None, "measured_output_tokens": None,
+                "usage_status": None, "usage_complete": None, "unknown_usage_calls": None,
+                "provider_request_attempts": None, "cost_usd": None, "measured_cost_usd": None,
+                "paid_tier_equivalent_cost_usd": None, "measured_paid_tier_equivalent_cost_usd": None,
+                "billable_cost_usd": None, "billable_cost_status": None, "cost_estimate_status": None,
+                "estimated_cost_usd": None, "confirmed_billable_cost_usd": None,
+                "provider_invoice_cost_usd": None, "budget_estimated_spend_usd": None,
+                "budget_remaining_usd": None, "budget_api_attempts": None,
+                "budget_input_tokens_reserved": None, "budget_output_tokens_reserved": None,
+                "failure_type": None,
                 "failure_stage": None, "failure_category": None, "failure_http_status": None,
                 "step_failure_diagnostics": "{}", "stage_timings": "{}"})
     return row
@@ -432,6 +441,14 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 except (OSError, ValueError, TypeError):
                     failure = {}
             usage = failure.get("usage", {})
+            if not isinstance(usage, dict):
+                usage = {}
+            usage_status = usage.get("usage_status")
+            if usage_status is None:
+                has_legacy_totals = usage.get("input_tokens") is not None and usage.get("output_tokens") is not None
+                usage_status = "complete" if has_legacy_totals else "unknown" if configured is not None else "not_requested"
+            usage_complete = usage.get("usage_complete", usage_status in {"complete", "not_requested"})
+            no_request = usage_status == "not_requested"
             step_failure = failure.get("step_failure", {})
             diagnostic_keys = ("step_id", "error_category", "safe_exception_type", "sandbox_blocked",
                                "repair_attempted", "provider_repair_failed")
@@ -439,10 +456,37 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                            if isinstance(step_failure, dict) else {})
             row.update({
                 "finished_at": datetime.now(timezone.utc).isoformat(), "status": "failed", "needs_review": None,
-                "latency_s": round(elapsed, 3), "input_tokens": usage.get("input_tokens"),
-                "output_tokens": usage.get("output_tokens"), "cost_usd": usage.get("cost_usd"),
-                "paid_tier_equivalent_cost_usd": usage.get("paid_tier_equivalent_cost_usd"),
-                "billable_cost_usd": usage.get("billable_cost_usd"), "provider_invoice_cost_usd": None,
+                "latency_s": round(elapsed, 3),
+                "input_tokens": (usage.get("input_tokens", 0) if no_request else
+                                 usage.get("input_tokens") if usage_complete else None),
+                "output_tokens": (usage.get("output_tokens", 0) if no_request else
+                                  usage.get("output_tokens") if usage_complete else None),
+                "measured_input_tokens": (usage.get("measured_input_tokens", usage.get("input_tokens", 0))
+                                           if no_request else usage.get("measured_input_tokens", usage.get("input_tokens"))),
+                "measured_output_tokens": (usage.get("measured_output_tokens", usage.get("output_tokens", 0))
+                                            if no_request else usage.get("measured_output_tokens", usage.get("output_tokens"))),
+                "usage_status": usage_status, "usage_complete": usage_complete,
+                "unknown_usage_calls": usage.get("unknown_usage_calls", 0 if no_request else None),
+                "provider_request_attempts": usage.get("provider_request_attempts", 0 if no_request else usage.get("calls")),
+                "cost_usd": (usage.get("cost_usd", 0.0) if no_request else
+                             usage.get("cost_usd") if usage_complete else None),
+                "estimated_cost_usd": (usage.get("estimated_cost_usd", usage.get("cost_usd", 0.0))
+                                       if usage_complete else None),
+                "measured_cost_usd": usage.get("measured_cost_usd", usage.get("cost_usd")),
+                "paid_tier_equivalent_cost_usd": (usage.get("paid_tier_equivalent_cost_usd")
+                                                   if usage_complete else None),
+                "measured_paid_tier_equivalent_cost_usd": usage.get(
+                    "measured_paid_tier_equivalent_cost_usd", usage.get("paid_tier_equivalent_cost_usd")),
+                "billable_cost_usd": (usage.get("billable_cost_usd", 0.0) if no_request else
+                                      usage.get("billable_cost_usd") if usage_complete else None),
+                "billable_cost_status": usage.get(
+                    "billable_cost_status", "unknown_usage" if not usage_complete else
+                    "not_requested" if no_request else "not_provider_confirmed"),
+                "cost_estimate_status": usage.get(
+                    "cost_estimate_status", "unknown" if not usage_complete else
+                    "not_requested" if no_request else "estimated_from_measured_usage"),
+                "provider_invoice_cost_usd": None,
+                "confirmed_billable_cost_usd": None,
                 "stage_timings": json.dumps(failure.get("stage_timings", {}), sort_keys=True),
                 "failure_type": type(exc).__name__,
                 "failure_stage": failure.get("stage", "pipeline" if configured is not None else "setup"),
@@ -460,7 +504,8 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
                             "budget_remaining_usd": budget_state["remaining_estimate_usd"],
                             "budget_api_attempts": budget_state["api_attempts"],
-                            "budget_input_tokens_reserved": budget_state["input_tokens_reserved"]})
+                            "budget_input_tokens_reserved": budget_state["input_tokens_reserved"],
+                            "budget_output_tokens_reserved": budget_state["output_tokens_reserved"]})
             if on_update:
                 on_update(row)
             return row
@@ -478,8 +523,21 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             "covered": sorted(covered), "missed": sorted({i.id for i in insights} - covered),
             "latency_s": round(wall, 3), "input_tokens": usage.get("input_tokens"),
             "output_tokens": usage.get("output_tokens"), "cost_usd": usage.get("cost_usd"),
+            "measured_input_tokens": usage.get("measured_input_tokens", usage.get("input_tokens")),
+            "measured_output_tokens": usage.get("measured_output_tokens", usage.get("output_tokens")),
+            "usage_status": usage.get("usage_status", "complete"),
+            "usage_complete": usage.get("usage_complete", True),
+            "unknown_usage_calls": usage.get("unknown_usage_calls", 0),
+            "provider_request_attempts": usage.get("provider_request_attempts", usage.get("calls")),
+            "measured_cost_usd": usage.get("measured_cost_usd", usage.get("cost_usd")),
+            "estimated_cost_usd": usage.get("estimated_cost_usd", usage.get("cost_usd")),
+            "cost_estimate_status": usage.get("cost_estimate_status", "estimated_from_measured_usage"),
             "paid_tier_equivalent_cost_usd": usage.get("paid_tier_equivalent_cost_usd"),
+            "measured_paid_tier_equivalent_cost_usd": usage.get(
+                "measured_paid_tier_equivalent_cost_usd", usage.get("paid_tier_equivalent_cost_usd")),
             "billable_cost_usd": usage.get("billable_cost_usd"), "provider_invoice_cost_usd": None,
+            "billable_cost_status": usage.get("billable_cost_status", "local_rate_estimate"),
+            "confirmed_billable_cost_usd": usage.get("confirmed_billable_cost_usd"),
             "llm_calls": usage.get("calls"), "stage_timings": json.dumps(run.get("stage_timings", {}), sort_keys=True),
             "failure_type": None, "failure_stage": None, "failure_category": None,
             "repair_attempts_reported": run.get("repairs", 0),
@@ -494,7 +552,8 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             row.update({"budget_estimated_spend_usd": budget_state["estimated_spend_usd"],
                         "budget_remaining_usd": budget_state["remaining_estimate_usd"],
                         "budget_api_attempts": budget_state["api_attempts"],
-                        "budget_input_tokens_reserved": budget_state["input_tokens_reserved"]})
+                        "budget_input_tokens_reserved": budget_state["input_tokens_reserved"],
+                        "budget_output_tokens_reserved": budget_state["output_tokens_reserved"]})
         if on_update:
             on_update(row)
         return row
@@ -503,18 +562,61 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
 def summarise(df: pd.DataFrame) -> pd.DataFrame:
     keys = ["result_class", "provider", "model_id", "repair"]
     frame = df.copy()
+    if "usage_status" not in frame:
+        frame["usage_status"] = "complete"
+    if "usage_complete" not in frame:
+        frame["usage_complete"] = frame["usage_status"].isin({"complete", "not_requested"})
+    for key in ("unknown_usage_calls", "measured_input_tokens", "measured_output_tokens",
+                "paid_tier_equivalent_cost_usd", "billable_cost_usd", "provider_invoice_cost_usd",
+                "confirmed_billable_cost_usd", "estimated_cost_usd", "budget_estimated_spend_usd",
+                "budget_input_tokens_reserved", "budget_output_tokens_reserved"):
+        if key not in frame:
+            frame[key] = pd.NA
+    if "cost_estimate_status" not in frame:
+        frame["cost_estimate_status"] = "estimated_from_measured_usage"
+
+    def safe_usage_mean(series: pd.Series):
+        if not frame.loc[series.index, "usage_complete"].fillna(False).all():
+            return float("nan")
+        return series.mean()
+
+    def status_summary(series: pd.Series) -> str:
+        values = set(series.dropna())
+        if not values:
+            return "unknown"
+        if "unknown" in values or "incomplete" in values:
+            return "incomplete" if len(values) > 1 or "incomplete" in values else "unknown"
+        if len(values) == 1:
+            return str(next(iter(values)))
+        return "not_requested" if values == {"not_requested"} else "complete"
+
     frame["review_frequency"] = [
         float(bool(value)) if status != "failed" and pd.notna(value) else float("nan")
         for status, value in zip(frame["status"], frame["needs_review"], strict=True)
     ]
     grouped = frame.groupby(keys, dropna=False)
     return grouped.agg(
+        usage_status=("usage_status", status_summary),
+        usage_complete=("usage_complete", "all"),
+        unknown_usage_calls=("unknown_usage_calls", lambda s: s.sum(min_count=1)),
         runs=("attempt_id", "count"), failed_runs=("status", lambda s: (s == "failed").sum()),
         numbers_checked=("numbers_checked", "mean"), halluc_raw=("hallucination_rate_raw", "mean"),
         halluc_final=("hallucination_rate_final", "mean"), coverage=("insight_coverage", "mean"),
         step_success=("step_success_rate", "mean"), needs_review=("review_frequency", "mean"),
-        latency_s=("latency_s", "mean"), cost_usd=("cost_usd", "mean"), repairs=("repair_attempts", "mean"),
-        input_tokens=("input_tokens", "mean"), output_tokens=("output_tokens", "mean"),
+        latency_s=("latency_s", "mean"), cost_usd=("cost_usd", safe_usage_mean),
+        estimated_cost_usd=("estimated_cost_usd", safe_usage_mean),
+        paid_tier_equivalent_cost_usd=("paid_tier_equivalent_cost_usd", safe_usage_mean),
+        billable_cost_usd=("billable_cost_usd", safe_usage_mean),
+        confirmed_billable_cost_usd=("confirmed_billable_cost_usd", safe_usage_mean),
+        provider_invoice_cost_usd=("provider_invoice_cost_usd", safe_usage_mean),
+        budget_estimated_spend_usd=("budget_estimated_spend_usd", "max"),
+        budget_input_tokens_reserved=("budget_input_tokens_reserved", "max"),
+        budget_output_tokens_reserved=("budget_output_tokens_reserved", "max"),
+        cost_estimate_status=("cost_estimate_status", status_summary),
+        repairs=("repair_attempts", "mean"), input_tokens=("input_tokens", safe_usage_mean),
+        output_tokens=("output_tokens", safe_usage_mean),
+        measured_input_tokens=("measured_input_tokens", "mean"),
+        measured_output_tokens=("measured_output_tokens", "mean"),
     ).reset_index()
 
 
@@ -533,13 +635,16 @@ def reproducibility(df: pd.DataFrame) -> pd.DataFrame:
 def to_markdown(summary: pd.DataFrame, repro: pd.DataFrame, per_dataset: pd.DataFrame,
                 manual: dict, latency: dict) -> str:
     def md(frame: pd.DataFrame) -> str:
-        return frame.round(3).to_markdown(index=False) if not frame.empty else "No successful attempts yet."
+        return frame.round(3).fillna("unknown").to_markdown(index=False) if not frame.empty else "No successful attempts yet."
 
     lines = ["# Evaluation results", "",
              "> Mock-provider rows are integration checks only and are grouped separately from real-model rows. "
              "They are not evidence of real-model accuracy.", "",
              "> `insight_coverage` is numeric value coverage and does not verify attribution. "
              "`numeric_ground_truth_accuracy` is left blank until claims are independently adjudicated.", "",
+             "> Token totals and `cost_usd` are unknown when usage is incomplete; `measured_*` fields cover only "
+             "responses with returned usage. `budget_*_tokens_reserved` and `budget_estimated_spend_usd` are "
+             "conservative reservation/estimate fields, not consumption. Provider invoice cost is not retrieved.", "",
              "## Aggregate by model and repair setting", md(summary), "",
              "## Coverage by dataset", md(per_dataset), "",
              "## Reproducibility (covered-insight Jaccard)", md(repro), "",

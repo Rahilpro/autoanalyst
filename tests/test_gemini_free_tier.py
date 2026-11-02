@@ -271,9 +271,12 @@ def test_free_tier_attempt_reservations_preserve_tokens_and_paid_equivalent(tmp_
     totals = llm.totals()
     assert llm.calls == 2
     assert response.billable_cost_usd == 0
-    assert totals["paid_tier_equivalent_cost_usd"] == pytest.approx(0.0002625)
-    assert totals["billable_cost_usd"] == 0
-    assert totals["input_tokens"] == 100
+    assert totals["usage_status"] == "incomplete" and totals["usage_complete"] is False
+    assert totals["provider_request_attempts"] == 2 and totals["unknown_usage_calls"] == 1
+    assert totals["paid_tier_equivalent_cost_usd"] is None and totals["billable_cost_usd"] is None
+    assert totals["input_tokens"] is None
+    assert totals["measured_paid_tier_equivalent_cost_usd"] == pytest.approx(0.0002625)
+    assert totals["measured_input_tokens"] == 100
     from autoanalyst.llm import ExperimentBudget
 
     budget = ExperimentBudget(budget_path, budget_usd=10, max_api_attempts=4,

@@ -42,7 +42,34 @@ def test_retry_then_success_and_cost_tracking(tmp_path, monkeypatch):
     r = llm.complete("s", "u", stage="t")
     assert llm.calls == 3 and r.cost_usd > 0
     assert r.cost_usd == pytest.approx(estimate_cost("claude-sonnet-5-5", 1000, 500))
-    assert llm.totals()["calls"] == 1 and llm.totals()["input_tokens"] == 1000
+    totals = llm.totals()
+    assert totals["calls"] == 1 and totals["input_tokens"] is None
+    assert totals["measured_input_tokens"] == 1000
+    assert totals["provider_request_attempts"] == 3 and totals["unknown_usage_calls"] == 2
+    assert totals["usage_status"] == "incomplete"
+
+
+def test_successful_measured_usage_totals_are_complete(tmp_path):
+    llm = Flaky(Settings(cache_dir=tmp_path, use_cache=False))
+    llm.complete("s", "u", stage="t")
+    totals = llm.totals()
+    assert totals["usage_status"] == "complete" and totals["usage_complete"] is True
+    assert totals["provider_request_attempts"] == 1 and totals["unknown_usage_calls"] == 0
+    assert (totals["input_tokens"], totals["output_tokens"]) == (1000, 500)
+    assert totals["measured_input_tokens"] == 1000
+    assert totals["paid_tier_equivalent_cost_usd"] == pytest.approx(estimate_cost(llm.model, 1000, 500))
+
+
+def test_mixed_measured_and_failed_attempt_usage_totals_are_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    llm = Flaky(Settings(cache_dir=tmp_path, use_cache=False), fail_times=1)
+    llm.complete("s", "u", stage="t")
+    totals = llm.totals()
+    assert totals["usage_status"] == "incomplete" and totals["usage_complete"] is False
+    assert totals["provider_request_attempts"] == 2 and totals["unknown_usage_calls"] == 1
+    assert (totals["input_tokens"], totals["output_tokens"]) == (None, None)
+    assert (totals["measured_input_tokens"], totals["measured_output_tokens"]) == (1000, 500)
+    assert totals["cost_usd"] is None and totals["paid_tier_equivalent_cost_usd"] is None
 
 
 def test_unknown_model_pricing_is_rejected_before_provider_call(tmp_path):
@@ -61,6 +88,10 @@ def test_unknown_model_pricing_is_rejected_before_provider_call(tmp_path):
     with pytest.raises(ConfigError, match="cost estimate"):
         llm.complete("system", "user")
     assert llm.calls == 0
+    totals = llm.totals()
+    assert totals["usage_status"] == "not_requested"
+    assert totals["provider_request_attempts"] == 0 and totals["usage_complete"] is True
+    assert totals["input_tokens"] == totals["output_tokens"] == 0
 
 
 def test_gives_up_after_three_failures(tmp_path, monkeypatch):

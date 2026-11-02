@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 from eval.datasets import make_dataset
 from eval.run_eval import (
+    _write_summary,
     create_experiment_dir,
     estimate_experiment_budget,
     main,
@@ -118,7 +119,12 @@ def test_bounded_failure_persists_503_row_and_reopens_shared_ledger(tmp_path, mo
             "model": "gemini-3.6-flash", "status": "failed",
             "meta": {"failure": {
                 "error_type": "RuntimeError", "stage": "execute", "http_status": 503,
-                "usage": {"calls": 1, "input_tokens": 1_331, "output_tokens": 3_895},
+                "usage": {"calls": 1, "provider_request_attempts": 2, "usage_status": "incomplete",
+                          "usage_complete": False, "unknown_usage_calls": 1,
+                          "input_tokens": None, "output_tokens": None,
+                          "measured_input_tokens": 1_331, "measured_output_tokens": 3_895,
+                          "cost_usd": None, "paid_tier_equivalent_cost_usd": None,
+                          "billable_cost_usd": None},
                 "stage_timings": {"plan": 0.2, "execute": 3.0},
                 "step_failure": {"step_id": "S4", "error_category": "sandbox_execution_failure",
                                  "safe_exception_type": "KeyError", "sandbox_blocked": False,
@@ -147,12 +153,25 @@ def test_bounded_failure_persists_503_row_and_reopens_shared_ledger(tmp_path, mo
     assert row["failure_http_status"] == 503
     assert row["failure_category"] == "provider_unavailable"
     assert json.loads(row["step_failure_diagnostics"])["step_id"] == "S4"
+    assert row["usage_status"] == "incomplete" and row["usage_complete"] is False
+    assert row["unknown_usage_calls"] == 1
+    assert pd.isna(row["input_tokens"]) and pd.isna(row["output_tokens"])
+    assert pd.isna(row["cost_usd"]) and pd.isna(row["paid_tier_equivalent_cost_usd"])
+    assert row["measured_input_tokens"] == 1_331 and row["measured_output_tokens"] == 3_895
     assert row["budget_api_attempts"] == snapshot["api_attempts"] == 2
     assert row["budget_input_tokens_reserved"] == snapshot["input_tokens_reserved"] == 42_048
+    assert row["budget_output_tokens_reserved"] == snapshot["output_tokens_reserved"] == 30_000
+    assert row["budget_estimated_spend_usd"] == pytest.approx(snapshot["estimated_spend_usd"])
+    stored_run = store.get_run(out / "runs" / row["run_id"] / "lake" / "autoanalyst.db", row["run_id"])
+    assert stored_run["tokens_in"] is None and stored_run["tokens_out"] is None
     assert [attempt["status"] for attempt in snapshot["attempts"]] == [
         "completed_usage_estimate", "failed_usage_unknown",
     ]
     assert "SECRET_SENTINEL" not in (out / "results.csv").read_text()
+    _write_summary(out, [row], ["sales"], {})
+    markdown = (out / "results.md").read_text()
+    assert "incomplete" in markdown and "unknown" in markdown
+    assert "0.076" in markdown  # conservative reservation is separate from measured cost
 
 
 def test_mock_pipeline_failure_is_terminal_and_saved_in_experiment(tmp_path, monkeypatch):
