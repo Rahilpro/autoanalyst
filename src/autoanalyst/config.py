@@ -52,6 +52,13 @@ class Settings:
     billing_mode: str = "standard"  # standard | gemini_free | gemini_bounded_free
     gemini_free_tier_attestation: Path | None = None
     gemini_bounded_pilot_attestation: Path | None = None
+    gemini_bounded_transient_retries: int = 0
+
+    def __post_init__(self):
+        if (isinstance(self.gemini_bounded_transient_retries, bool) or
+                not isinstance(self.gemini_bounded_transient_retries, int) or
+                self.gemini_bounded_transient_retries not in (0, 1)):
+            raise ValueError("bounded Gemini transient retries must be 0 or 1")
 
     @property
     def db_path(self) -> Path:

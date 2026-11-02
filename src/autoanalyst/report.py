@@ -218,9 +218,13 @@ def render_html(run: dict, review: dict | None, run_dir: Path) -> str:
                      f"<td>{e(f['description'])}</td><td>{e(format_value(f['value']))}</td></tr>")
     parts.append("</table></div>")
     u = run["usage"]
+    usage_status = u.get("usage_status", "complete")
+    input_tokens = f"{u['input_tokens']:,}" if u.get("input_tokens") is not None else "unknown"
+    output_tokens = f"{u['output_tokens']:,}" if u.get("output_tokens") is not None else "unknown"
+    cost = f"${u['cost_usd']:.4f}" if u.get("cost_usd") is not None else "unknown"
     parts.append(f"<h2>Appendix C: run metadata</h2><p class='meta'>Rows: {prof['rows']:,}, columns: {prof['cols']}. "
-                 f"LLM calls: {u['calls']}, tokens in/out: {u['input_tokens']:,}/{u['output_tokens']:,}, "
-                 f"cost: ${u['cost_usd']:.4f}, LLM latency: {u['latency_s']}s. Stage timings (s): "
+                 f"LLM calls: {u['calls']}, tokens in/out: {input_tokens}/{output_tokens}, "
+                 f"cost: {cost}, usage status: {e(str(usage_status))}, LLM latency: {u['latency_s']}s. Stage timings (s): "
                  f"{e(', '.join(f'{k}={v}' for k, v in run['stage_timings'].items()))}</p></body></html>")
     return "".join(parts)
 
@@ -282,11 +286,14 @@ def render_markdown(run: dict, review: dict | None, run_dir: Path | None = None)
                      + f" | {_md_cell(format_value(fact['value']))} |")
     prof, usage = run.get("profile", {}), run.get("usage", {})
     if prof or usage:
+        cost = f"${usage['cost_usd']:.4f}" if usage.get("cost_usd") is not None else "unknown"
         L += ["", "## Run metadata", "",
               f"Rows: {prof.get('rows', 'n/a')}, columns: {prof.get('cols', 'n/a')}. "
               f"LLM calls: {usage.get('calls', 'n/a')}, tokens in/out: "
-              f"{usage.get('input_tokens', 'n/a')}/{usage.get('output_tokens', 'n/a')}, "
-              f"cost: ${usage.get('cost_usd', 0):.4f}, LLM latency: {usage.get('latency_s', 'n/a')}s.",
+              f"{usage.get('input_tokens', 'unknown') if usage.get('input_tokens') is not None else 'unknown'}/"
+              f"{usage.get('output_tokens', 'unknown') if usage.get('output_tokens') is not None else 'unknown'}, "
+              f"cost: {cost}, usage status: {usage.get('usage_status', 'unknown')}, "
+              f"LLM latency: {usage.get('latency_s', 'n/a')}s.",
               f"Stage timings (s): {', '.join(f'{k}={v}' for k, v in run.get('stage_timings', {}).items())}"]
     L += ["", "## Caveats"] + [f"- {c}" for c in nar.get("caveats", [])]
     L += ["", "## Next steps"] + [f"- {c}" for c in nar.get("next_steps", [])]

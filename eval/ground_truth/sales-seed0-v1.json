@@ -1,0 +1,210 @@
+{
+  "columns": [
+    "order_id",
+    "order_date",
+    "region",
+    "product_category",
+    "revenue",
+    "units",
+    "unit_price",
+    "discount_pct"
+  ],
+  "dataset": "sales",
+  "dataset_sha256": "9eaac2098376e0aebfa09f1ffd16c9b8649d97f66dd4c0b4ba4923816262052d",
+  "freeze_id": "seed0-v1",
+  "metrics": {
+    "average_order_value": {
+      "definition": "Total row revenue divided by distinct order count.",
+      "filters": {},
+      "grouping_keys": [],
+      "methodology": "sum(revenue) / nunique(order_id), rounded to cents",
+      "unit": "USD/order",
+      "value": 154.17
+    },
+    "category_performance": {
+      "definition": "Revenue, distinct order count, average order value, and units by product_category.",
+      "filters": {},
+      "grouping_keys": [
+        "product_category"
+      ],
+      "methodology": "pandas groupby(product_category, sort=True)",
+      "unit": "USD, orders, USD/order, units",
+      "value": {
+        "Apparel": {
+          "average_order_value": 153.26,
+          "revenue": 116634.47,
+          "transaction_count": 761,
+          "units": 3100
+        },
+        "Electronics": {
+          "average_order_value": 163.99,
+          "revenue": 121518.97,
+          "transaction_count": 741,
+          "units": 3064
+        },
+        "Grocery": {
+          "average_order_value": 148.13,
+          "revenue": 116280.33,
+          "transaction_count": 785,
+          "units": 3145
+        },
+        "Home": {
+          "average_order_value": 151.58,
+          "revenue": 108079.72,
+          "transaction_count": 713,
+          "units": 2827
+        }
+      }
+    },
+    "missing_discount_count": {
+      "definition": "Rows where discount_pct is missing.",
+      "filters": {},
+      "grouping_keys": [],
+      "methodology": "pandas isna(discount_pct).sum()",
+      "unit": "rows",
+      "value": 244
+    },
+    "monthly_revenue": {
+      "definition": "Revenue sum by calendar month.",
+      "filters": {},
+      "grouping_keys": [
+        "order_date month"
+      ],
+      "methodology": "pandas groupby(month).sum(), rounded to cents",
+      "unit": "USD/month",
+      "value": {
+        "2023-01": 22302.13,
+        "2023-02": 12078.2,
+        "2023-03": 15365.28,
+        "2023-04": 17954.19,
+        "2023-05": 16093.77,
+        "2023-06": 14251.26,
+        "2023-07": 17225.23,
+        "2023-08": 15783.42,
+        "2023-09": 18094.15,
+        "2023-10": 17052.52,
+        "2023-11": 16797.56,
+        "2023-12": 14819.35,
+        "2024-01": 20276.12,
+        "2024-02": 24362.27,
+        "2024-03": 19892.8,
+        "2024-04": 18238.59,
+        "2024-05": 18280.89,
+        "2024-06": 24703.72,
+        "2024-07": 20597.27,
+        "2024-08": 19160.93,
+        "2024-09": 24991.34,
+        "2024-10": 27541.94,
+        "2024-11": 19554.7,
+        "2024-12": 27095.86
+      }
+    },
+    "monthly_revenue_change_pct": {
+      "definition": "Month-over-month revenue percentage change; first month has no prior month.",
+      "filters": {},
+      "grouping_keys": [
+        "order_date month"
+      ],
+      "methodology": "(current month revenue - previous month revenue) / previous month revenue * 100, rounded to 4 decimals",
+      "unit": "percent",
+      "value": {
+        "2023-01": null,
+        "2023-02": -45.8428,
+        "2023-03": 27.215,
+        "2023-04": 16.8491,
+        "2023-05": -10.362,
+        "2023-06": -11.4486,
+        "2023-07": 20.8681,
+        "2023-08": -8.3703,
+        "2023-09": 14.6402,
+        "2023-10": -5.7567,
+        "2023-11": -1.4951,
+        "2023-12": -11.7768,
+        "2024-01": 36.8219,
+        "2024-02": 20.1525,
+        "2024-03": -18.3459,
+        "2024-04": -8.3156,
+        "2024-05": 0.2319,
+        "2024-06": 35.1341,
+        "2024-07": -16.6228,
+        "2024-08": -6.9734,
+        "2024-09": 30.4286,
+        "2024-10": 10.2059,
+        "2024-11": -29.0003,
+        "2024-12": 38.5644
+      }
+    },
+    "region_performance": {
+      "definition": "Revenue, distinct order count, average order value, and units by region.",
+      "filters": {},
+      "grouping_keys": [
+        "region"
+      ],
+      "methodology": "pandas groupby(region, sort=True)",
+      "unit": "USD, orders, USD/order, units",
+      "value": {
+        "East": {
+          "average_order_value": 154.33,
+          "revenue": 106799.61,
+          "transaction_count": 692,
+          "units": 2820
+        },
+        "North": {
+          "average_order_value": 137.53,
+          "revenue": 117177.45,
+          "transaction_count": 852,
+          "units": 3464
+        },
+        "South": {
+          "average_order_value": 119.21,
+          "revenue": 88333.4,
+          "transaction_count": 741,
+          "units": 2959
+        },
+        "West": {
+          "average_order_value": 210.07,
+          "revenue": 150203.03,
+          "transaction_count": 715,
+          "units": 2893
+        }
+      }
+    },
+    "total_revenue": {
+      "definition": "Sum of the revenue column across all rows.",
+      "filters": {},
+      "grouping_keys": [],
+      "methodology": "pandas sum(revenue), rounded to cents",
+      "unit": "USD",
+      "value": 462513.49
+    },
+    "total_units": {
+      "definition": "Sum of units across all rows.",
+      "filters": {},
+      "grouping_keys": [],
+      "methodology": "pandas sum(units)",
+      "unit": "units",
+      "value": 12136
+    },
+    "transaction_count": {
+      "definition": "Count of distinct order_id values.",
+      "filters": {},
+      "grouping_keys": [],
+      "methodology": "pandas nunique(order_id)",
+      "unit": "orders",
+      "value": 3000
+    }
+  },
+  "missing_value_policy": "blank CSV fields are missing; nonblank category labels are preserved",
+  "missing_values": {
+    "discount_pct": 244
+  },
+  "objective": "Describe order volume, regional/category revenue, monthly revenue trend, missing discounts, correlations, and outliers; do not imply causation.",
+  "reference_type": "independent_deterministic_pandas",
+  "rounding_tolerance": {
+    "absolute": 0.01,
+    "policy": "Numeric claim matches when absolute error <= max(absolute tolerance, relative tolerance * abs(reference)); reported money uses cents.",
+    "relative": 0.001
+  },
+  "row_count": 3000,
+  "schema_version": 1
+}

@@ -375,7 +375,7 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
                 "budget_input_tokens_reserved": None, "budget_output_tokens_reserved": None,
                 "failure_type": None,
                 "failure_stage": None, "failure_category": None, "failure_http_status": None,
-                "step_failure_diagnostics": "{}", "stage_timings": "{}"})
+                "step_failure_diagnostics": "{}", "provider_retry_events": "[]", "stage_timings": "{}"})
     return row
 
 
@@ -414,6 +414,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 use_cache=False, sandbox_timeout_s=base.sandbox_timeout_s,
                 sandbox_memory_mb=base.sandbox_memory_mb, max_steps=base.max_steps,
                 max_step_repairs=base.max_step_repairs, max_narrative_repairs=base.max_narrative_repairs,
+                gemini_bounded_transient_retries=base.gemini_bounded_transient_retries,
                 review_threshold=base.review_threshold, max_cost_usd=base.max_cost_usd,
                 experiment_budget_path=base.experiment_budget_path,
                 experiment_budget_usd=base.experiment_budget_usd,
@@ -493,6 +494,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 "failure_http_status": failure.get("http_status", getattr(exc, "http_status", None)),
                 "failure_category": _failure_category(exc),
                 "step_failure_diagnostics": json.dumps(diagnostics, sort_keys=True),
+                "provider_retry_events": json.dumps(usage.get("provider_retry_events", []), sort_keys=True),
             })
             if configured is not None and configured.experiment_budget_path:
                 budget_state = ExperimentBudget(
@@ -541,6 +543,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             "llm_calls": usage.get("calls"), "stage_timings": json.dumps(run.get("stage_timings", {}), sort_keys=True),
             "failure_type": None, "failure_stage": None, "failure_category": None,
             "repair_attempts_reported": run.get("repairs", 0),
+            "provider_retry_events": json.dumps(usage.get("provider_retry_events", []), sort_keys=True),
         })
         if configured.experiment_budget_path:
             budget_state = ExperimentBudget(
@@ -686,6 +689,8 @@ def main(argv=None) -> int:
     ap.add_argument("--budget-usd", type=float, help="required cumulative estimate ceiling for real-model runs")
     ap.add_argument("--max-api-attempts", type=int, default=40,
                     help="maximum provider request attempts across all models and repair/retry calls")
+    ap.add_argument("--retry-gemini-transient-once", action="store_true",
+                    help="bounded Gemini Free Tier only: opt in to one retry for HTTP 503/504 (still within the four-attempt cap)")
     ap.add_argument("--continue-budget-from", help="copy prior budget.json into this new experiment (settings must match)")
     ap.add_argument("--validate-pilot-manifest", action="store_true",
                     help="validate the prepared manifest offline and exit")
@@ -792,7 +797,10 @@ def main(argv=None) -> int:
             base, billing_mode="gemini_bounded_free",
             gemini_bounded_pilot_attestation=Path(args.gemini_bounded_pilot_attestation),
             experiment_max_input_tokens=bounded_attestation["local_input_token_ceiling"],
+            gemini_bounded_transient_retries=(1 if args.retry_gemini_transient_once else 0),
         )
+    elif args.retry_gemini_transient_once:
+        raise SystemExit("--retry-gemini-transient-once requires bounded Gemini Free Tier mode")
     if args.gemini_free_tier_attestation:
         if (datasets != ["sales"] or providers != ["gemini"] or
                 model_ids.get("gemini") not in GEMINI_FREE_TIER_MODELS or args.repeats != 1 or
@@ -847,6 +855,7 @@ def main(argv=None) -> int:
                      "max_cost_usd_per_run": base.max_cost_usd,
                      "experiment_budget_usd": args.budget_usd if real_providers else None,
                      "max_api_attempts": args.max_api_attempts if real_providers else None,
+                     "gemini_bounded_transient_retries": base.gemini_bounded_transient_retries,
                      "concurrency": 1},
         "billing_mode": base.billing_mode,
         "billing_note": ("billable cost is estimated at $0 only conditional on the attested non-billing project; "

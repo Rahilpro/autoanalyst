@@ -202,3 +202,14 @@ def test_failed_source_step_is_disclosed_for_any_persisted_fact(tmp_path):
 
     assert "source step failed; computed output unavailable" in html
     assert "source step failed; computed output unavailable" in markdown
+
+
+def test_reports_render_unknown_usage_without_turning_it_into_zero(tmp_path):
+    run = report_run(usage={"calls": 2, "input_tokens": None, "output_tokens": None,
+                            "cost_usd": None, "latency_s": 20, "usage_status": "incomplete"})
+    html = render_html(run, None, tmp_path)
+    markdown = render_markdown(run, None, tmp_path)
+    for output in (html, markdown):
+        assert "unknown" in output.lower()
+        assert "incomplete" in output.lower()
+        assert "$0.0000" not in output

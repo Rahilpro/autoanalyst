@@ -545,6 +545,7 @@ class BaseLLM:
         self.usage: list[dict] = []
         self.provider_request_attempts = 0
         self.unknown_usage_calls = 0
+        self.provider_retry_events: list[dict] = []
         self.free_tier_attestation = None
         self.bounded_free_tier_attestation = None
         if self.settings.billing_mode == "gemini_free":
@@ -578,6 +579,10 @@ class BaseLLM:
                 raise ConfigError("bounded Gemini input cap differs from the validated TPM ceiling")
         elif self.settings.billing_mode != "standard":
             raise ConfigError(f"unknown billing mode '{self.settings.billing_mode}'")
+        if self.settings.gemini_bounded_transient_retries not in (0, 1):
+            raise ConfigError("bounded Gemini transient retries must be 0 or 1")
+        if self.settings.gemini_bounded_transient_retries and self.settings.billing_mode != "gemini_bounded_free":
+            raise ConfigError("Gemini bounded transient retries are available only in bounded Free Tier mode")
         budget_values = (self.settings.experiment_budget_path, self.settings.experiment_budget_usd,
                          self.settings.experiment_max_api_attempts)
         if any(value is not None for value in budget_values) and not all(value is not None for value in budget_values):
@@ -618,21 +623,48 @@ class BaseLLM:
                 f"LLM spend ${spent:.4f} reached the per-run cap ${self.settings.max_cost_usd:.2f} (AA_MAX_COST_USD)")
         last_exc: Exception | None = None
         bounded_pilot = self.settings.billing_mode == "gemini_bounded_free"
-        max_attempts = 1 if bounded_pilot else 5
+        max_attempts = (1 + self.settings.gemini_bounded_transient_retries) if bounded_pilot else 5
+        last_safe_error: RuntimeError | None = None
+        retry_delay_started: float | None = None
         for attempt in range(max_attempts):
             reservation_id = None
             request_started = False
+            retry_event_index = None
             if self.experiment_budget is not None:
                 input_bound = max(self.settings.experiment_input_token_floor,
                                   len(system.encode("utf-8")) + len(user.encode("utf-8")))
                 if bounded_pilot:
                     input_bound += GEMINI_BOUNDED_INPUT_OVERHEAD
                 # Both existing adapters reserve up to three times the logical output limit.
-                reservation_id = self.experiment_budget.reserve(self.model, stage, input_bound, max_tokens * 3)
+                try:
+                    reservation_id = self.experiment_budget.reserve(self.model, stage, input_bound, max_tokens * 3)
+                except BudgetExceededError:
+                    if bounded_pilot and attempt > 0:
+                        delay = max(0.0, time.time() -
+                                    (retry_delay_started if retry_delay_started is not None else time.time()))
+                        self.provider_retry_events.append({
+                            "retry_number": attempt, "stage": stage,
+                            "http_status": getattr(last_safe_error, "http_status", None),
+                            "elapsed_delay_s": round(delay, 3),
+                            "reservation_outcome": "budget_or_attempt_cap_blocked",
+                        })
+                        if last_safe_error is not None:
+                            last_safe_error.provider_retry_events = list(self.provider_retry_events)
+                            raise last_safe_error from None
+                    raise
             try:
                 t0 = time.perf_counter()
                 if bounded_pilot and reservation_id is not None:
-                    with self.experiment_budget.request_slot(reservation_id):
+                    with self.experiment_budget.request_slot(reservation_id) as request_started_at:
+                        if attempt > 0:
+                            delay = max(0.0, request_started_at -
+                                        (retry_delay_started if retry_delay_started is not None else request_started_at))
+                            self.provider_retry_events.append({
+                                "retry_number": attempt, "stage": stage, "http_status": None,
+                                "trigger_http_status": getattr(last_safe_error, "http_status", None),
+                                "elapsed_delay_s": round(delay, 3), "reservation_outcome": "reserved_and_started",
+                            })
+                            retry_event_index = len(self.provider_retry_events) - 1
                         request_started = True
                         self.provider_request_attempts += 1
                         resp = self._call(system, user, max_tokens, temperature)
@@ -657,6 +689,18 @@ class BaseLLM:
                     if status_code is not None:
                         safe_error.http_status = status_code
                     safe_error.provider_request_failed = True
+                    self.provider_retry_events.append({
+                        "retry_number": attempt, "stage": stage, "http_status": status_code,
+                        "elapsed_delay_s": 0.0, "reservation_outcome": "reserved_and_failed",
+                    })
+                    last_safe_error = safe_error
+                    retryable_status = status_code in {503, 504}
+                    if retryable_status and attempt < max_attempts - 1:
+                        retry_delay_started = time.time()
+                        # The application backoff is at least the ledger's 15-second pacing interval.
+                        time.sleep(max(15.0, self.experiment_budget.min_request_interval_s))
+                        continue
+                    safe_error.provider_retry_events = list(self.provider_retry_events)
                     raise safe_error from None
                 transient = is_transient(exc)
                 log(logger, "llm_retry", stage=stage, attempt=attempt + 1, error=type(exc).__name__,
@@ -688,6 +732,11 @@ class BaseLLM:
                         resp.billable_cost_usd = 0.0
                 if reservation_id is not None:
                     self.experiment_budget.settle(reservation_id, resp.input_tokens, resp.output_tokens)
+                if retry_event_index is not None:
+                    self.provider_retry_events[retry_event_index]["reservation_outcome"] = (
+                        "completed_usage_measured" if resp.input_tokens is not None and resp.output_tokens is not None
+                        else "completed_usage_unknown"
+                    )
                 break
         else:
             raise RuntimeError(f"LLM call failed after {max_attempts} attempts: {last_exc}") from last_exc
@@ -762,6 +811,7 @@ class BaseLLM:
             "confirmed_billable_cost_usd": None,
             "provider_invoice_cost_usd": None,
             "latency_s": round(sum(u["latency_s"] for u in self.usage), 3),
+            "provider_retry_events": list(self.provider_retry_events),
         }
 
 
