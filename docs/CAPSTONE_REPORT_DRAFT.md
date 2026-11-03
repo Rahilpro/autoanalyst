@@ -5,7 +5,7 @@
 
 ## 1. Abstract
 
-AutoAnalyst is a Python system that uses an LLM to plan exploratory analyses, proposes Python code, runs that code in a restricted subprocess, registers computed outputs in a fact ledger, and generates a report with numeric and semantic verification. The project includes human review, run metadata, audit records, and a frozen synthetic evaluation set. The current evidence demonstrates offline pipeline integration on synthetic sales data and records two failed bounded Gemini sales attempts. It does not establish real-model sales accuracy: neither attempt produced a complete real-model report. A successful mock run is integration evidence only.
+AutoAnalyst is a Python system that uses an LLM to plan exploratory analyses, proposes Python code, runs that code in a restricted subprocess, registers computed outputs in a fact ledger, and generates a report with numeric and semantic verification. The project includes human review, run metadata, audit records, and a frozen synthetic evaluation set. The current evidence demonstrates offline pipeline integration on synthetic sales data and records three failed bounded Gemini sales attempts. It does not establish real-model sales accuracy: none produced a complete real-model report. A successful mock run is integration evidence only.
 
 ## 2. Introduction and research objectives
 
@@ -55,13 +55,13 @@ For a later comparison, use the same frozen input and objective, disable cache, 
 
 ## 9. Offline integration results
 
-One mock evaluation was run on 3 November 2026 and stored outside the repository at `/tmp/autoanalyst-capstone-final/week6-final-s4-mock-20261103/`. The experiment and result row completed successfully. All four analysis steps (S1–S4) succeeded, 70 facts were registered, and both HTML and Markdown reports were generated. Internal numeric grounding was 100%; semantic checks were 27 supported, zero contradicted, and zero uncertain. These are results for that mock integration run and the system's own checks, not factual-accuracy estimates for a real LLM.
+A final mock evaluation was run on 3 November 2026 and stored outside the repository at `/tmp/autoanalyst-final-offline-signoff-r2/week6-final-signoff-mock-20261103-r2/`. The experiment, evaluation row, and database run completed successfully. All four analysis steps (S1–S4) succeeded, 70 facts were registered, and both HTML and Markdown reports were generated. Internal numeric grounding was 100%; semantic checks were 27 supported, zero contradicted, and zero uncertain. The mock run measured 2,308 input tokens, 1,062 output tokens, and 3.264 seconds end to end; these are mock integration measurements, not Gemini usage or timing.
 
-The independent evaluator extracted 10 narrative claims, but evaluated none numerically; nine were uncheckable and numeric accuracy was therefore not measured. It marked the run `not_measured_mock`. The reported step success rate was 4/4 for this one integration run. Mock token counts and latency are plumbing measurements only and are not Gemini measurements.
+The independent evaluator extracted 10 narrative claims, but evaluated none numerically; nine were uncheckable and one required manual review. Numeric accuracy was therefore not measured. It marked the run `not_measured_mock`. The reported step success rate was 4/4 for this one integration run. The mock cost estimates were $0; these are not provider-billing measurements.
 
 ## 10. Real Gemini experimental observations
 
-Two real bounded attempts are relevant to this draft. On 30 October, the operator-reported run reached planning and S1–S3, then failed at S4 and received HTTP 503 during repair. Its saved evaluation row and experiment manifest currently show `running`, so its terminal status is not consistently represented by those artifacts. No complete real report is available.
+Three real bounded attempts are relevant to this draft. On 30 October, the operator-reported run reached planning and S1–S3, then failed at S4 and received HTTP 503 during repair. Its saved evaluation row and experiment manifest currently show `running`, so its terminal status is not consistently represented by those artifacts. No complete real report is available.
 
 On 2 November, the saved evaluation records a planning-stage `provider_unavailable` failure with HTTP 503 and terminal experiment status `stopped_on_failure`; reported request usage is not available in that row. On 3 November, the saved evaluation records execution-stage S4 failure with sanitized exception type `TypeError`, followed by two HTTP 503 repair failures. Three provider attempts are recorded; planning usage was measured at 1,331 input and 5,199 output tokens, while the two repair-call usage values are unknown. The experiment stopped with failure and no completed real sales report. The error message and original S4 code were not preserved.
 
@@ -89,14 +89,14 @@ The evaluator distinguishes correct numeric claims, incorrect claims, uncheckabl
 
 ## 13. Conclusion
 
-The current evidence supports a limited conclusion: the offline mock pipeline can complete a frozen synthetic sales workflow, produce reports, register facts, and run numeric and semantic checks. It does not support a claim that real Gemini generated an accurate sales report. Two real bounded attempts failed before a complete report, and the exact S4 code-level cause is unavailable. The next useful evidence is a new, separately authorized bounded run after the code revision is clean and committed, the reset-window attestation is fresh, and the operator accepts the remaining provider-availability risk. If a new analysis step fails, the opt-in local capture and sandbox replay path may provide more diagnostic evidence without contacting the model again.
+The current evidence supports a limited conclusion: the offline mock pipeline can complete a frozen synthetic sales workflow, produce reports, register facts, and run numeric and semantic checks. It does not support a claim that real Gemini generated an accurate sales report. Three real bounded attempts failed before a complete report, and the exact S4 code-level cause is unavailable. The next useful evidence is a new, separately authorized bounded run after the code revision is clean and committed, the reset-window attestation is fresh, and the operator accepts the remaining provider-availability risk. If a new analysis step fails, the opt-in local capture and sandbox replay path may provide more diagnostic evidence without contacting the model again.
 
 ## 14. References
 
 ### Research literature
 
 1. Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., & Cao, Y. (2022). *ReAct: Synergizing Reasoning and Acting in Language Models*. arXiv:2210.03629. https://arxiv.org/abs/2210.03629
-2. Madaan, A., Tandon, N., Gupta, P., Hallinan, S., Gao, L., Wiegreffe, S., et al. (2023). *Self-Refine: Iterative Refinement with Self-Feedback*. arXiv:2303.17651. https://arxiv.org/abs/2303.17651
+2. Madaan, A., Tandon, N., Gupta, P., Hallinan, S., Gao, L., Wiegreffe, S., Alon, U., Dziri, N., Prabhumoye, S., Yang, Y., Gupta, S., Majumder, B. P., Hermann, K., Welleck, S., Yazdanbakhsh, A., & Clark, P. (2023). *Self-Refine: Iterative Refinement with Self-Feedback*. arXiv:2303.17651. https://arxiv.org/abs/2303.17651
 3. Cai, T., Wang, X., Ma, T., Chen, X., & Zhou, D. (2023). *Large Language Models as Tool Makers*. arXiv:2305.17126. https://arxiv.org/abs/2305.17126
 
 ### Project evidence
@@ -106,4 +106,4 @@ The current evidence supports a limited conclusion: the offline mock pipeline ca
 - `eval/frozen/seed0-v1/manifest.json` and `eval/ground_truth/sales-seed0-v1.json` — frozen input identity and independent deterministic reference.
 - `eval/sales_accuracy.py` — claim extraction and conservative accuracy scoring implementation.
 - `src/autoanalyst/analysis.py`, `src/autoanalyst/sandbox.py`, and `src/autoanalyst/sandbox_runner.py` — planning/execution and sandbox implementation.
-- Offline mock artifacts: `/tmp/autoanalyst-capstone-final/week6-final-s4-mock-20261103/` (local temporary output; not a historical real-model artifact).
+- Offline mock artifacts: `/tmp/autoanalyst-final-offline-signoff/week6-final-signoff-mock-20261103/` (local temporary output; not a historical real-model artifact).

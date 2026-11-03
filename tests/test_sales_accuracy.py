@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pytest
 from eval.sales_accuracy import build_sales_ground_truth, evaluate_report_claims, evaluate_run_report
 
 FROZEN = Path(__file__).parents[1] / "eval" / "frozen" / "seed0-v1"
@@ -101,3 +102,50 @@ def test_mock_or_unclassified_report_is_never_counted_as_real_accuracy(tmp_path)
     assert mocked["real_model_accuracy_status"] == "not_measured_mock"
     assert unclassified["numeric_accuracy_checked"] is None
     assert mocked["numeric_accuracy_checked"] is None
+
+
+def test_mixed_claim_fixture_counts_correct_wrong_uncheckable_and_review_separately():
+    truth = json.loads((Path(__file__).parents[1] / "eval" / "ground_truth" /
+                        "sales-seed0-v1.json").read_text())
+    categories = truth["metrics"]["category_performance"]["value"]
+    ordered = sorted(categories, key=lambda name: categories[name]["revenue"])
+    low, high = ordered[0], ordered[-1]
+    february_change = truth["metrics"]["monthly_revenue_change_pct"]["value"]["2023-02"]
+    claims = [
+        {"section": "summary", "text": f"Total revenue was ${truth['metrics']['total_revenue']['value']:,.2f}."},
+        {"section": "summary", "text": "Total revenue was $1.00."},
+        {"section": "findings", "text": f"{high} revenue was higher than {low} revenue."},
+        {"section": "findings", "text": f"Revenue change in 2023-02 was {february_change + 100:.4f}%."},
+        {"section": "summary", "text": "Revenue per employee was 17 dollars."},
+        {"section": "caveats", "text": "Discounts caused revenue growth."},
+    ]
+
+    result = evaluate_report_claims(claims, truth)
+
+    assert [row["classification"] for row in result["claims"]] == [
+        "correct", "incorrect", "correct_comparison", "incorrect", "uncheckable", "requires_manual_review",
+    ]
+    assert (result["correct_claims"], result["incorrect_claims"]) == (2, 2)
+    assert result["uncheckable_claims"] == result["manual_review_claims"] == 1
+    assert result["claim_coverage"] == pytest.approx(4 / 6)
+    assert result["numeric_accuracy_checked"] == pytest.approx(1 / 3)
+    assert result["numeric_claims_evaluated"] == 3
+
+
+def test_claim_scoring_is_invariant_to_internal_fact_ledger_contents(tmp_path):
+    truth = json.loads((Path(__file__).parents[1] / "eval" / "ground_truth" /
+                        "sales-seed0-v1.json").read_text())
+    revenue = truth["metrics"]["total_revenue"]["value"]
+    narrative = {"summary": f"Total revenue was ${revenue:,.2f}.", "findings": [], "caveats": [], "next_steps": []}
+    common = {"provider": "mock", "narrative": narrative, "verification": {"score": 1.0}, "steps": []}
+    with_facts = tmp_path / "with-facts.json"
+    without_facts = tmp_path / "without-facts.json"
+    with_facts.write_text(json.dumps({**common, "facts": [{"value": -1_000_000}]}))
+    without_facts.write_text(json.dumps({**common, "facts": [{"value": revenue}]}))
+
+    first = evaluate_run_report(with_facts, execution_class="mock_integration")
+    second = evaluate_run_report(without_facts, execution_class="mock_integration")
+
+    assert first["claims"] == second["claims"]
+    assert first["numeric_accuracy_checked"] is second["numeric_accuracy_checked"] is None
+    assert first["real_model_accuracy_status"] == second["real_model_accuracy_status"] == "not_measured_mock"

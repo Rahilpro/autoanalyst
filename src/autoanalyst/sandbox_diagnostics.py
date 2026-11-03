@@ -29,8 +29,10 @@ _SENSITIVE = re.compile(
 _DIAGNOSTIC_FIELDS = {
     "step_id", "error_category", "safe_exception_type", "sandbox_blocked",
     "repair_attempted", "provider_repair_failed", "sandbox_phase", "analysis_line",
-    "analysis_code_sha256", "code_capture_status",
+    "analysis_code_sha256",
 }
+_ERROR_CATEGORIES = {"sandbox_blocked", "sandbox_timeout", "invalid_generated_code", "sandbox_execution_failure"}
+_SANDBOX_PHASES = {"analysis_code", "result_normalization", "chart_normalization"}
 
 
 def _frozen_digest() -> str:
@@ -61,6 +63,12 @@ def _safe_to_retain(code: str, dataset_path: str | Path) -> bool:
             if isinstance(node, ast.Constant):
                 if isinstance(node.value, str) and node.value in dataset_strings:
                     return False
+                if isinstance(node.value, str) and (
+                    len(node.value) > 80
+                    or re.search(r"(?i)\b(?:system prompt|user prompt|user request|instructions|you are|analyze the dataset)\b",
+                                 node.value)
+                ):
+                    return False
                 if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
                     if float(node.value) in dataset_numbers:
                         return False
@@ -85,21 +93,45 @@ def _sanitize_diagnostics(diagnostics: dict | None) -> dict:
         or not 1 <= clean["analysis_line"] <= 10_000
     ):
         clean.pop("analysis_line", None)
+    if clean.get("error_category") not in _ERROR_CATEGORIES:
+        clean.pop("error_category", None)
+    if clean.get("sandbox_phase") not in _SANDBOX_PHASES:
+        clean.pop("sandbox_phase", None)
+    for key in ("sandbox_blocked", "repair_attempted", "provider_repair_failed"):
+        if key in clean and not isinstance(clean[key], bool):
+            clean.pop(key, None)
+    if "analysis_code_sha256" in clean and (
+        not isinstance(clean["analysis_code_sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", clean["analysis_code_sha256"])
+    ):
+        clean.pop("analysis_code_sha256", None)
     return clean
+
+
+def _open_capture_dir(*, create: bool) -> int:
+    directory = DEFAULT_CAPTURE_DIR
+    eval_root = PROJECT_ROOT / "eval"
+    expected_parent = eval_root / "results"
+    if (directory.parent.resolve() != expected_parent.resolve() or eval_root.is_symlink()
+            or expected_parent.is_symlink() or expected_parent.resolve() != expected_parent):
+        raise OSError("capture directory is outside its designated root")
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(directory, flags)
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    if create:
+        os.fchmod(fd, 0o700)
+    elif mode & 0o077:
+        os.close(fd)
+        raise PermissionError("capture directory permissions are too broad")
+    return fd
 
 
 def capture_failed_code(code: str, dataset_path: str | Path, *, diagnostics: dict | None = None) -> Path | None:
     """Persist approved failed code only; no prompts, rows, outputs, or raw errors are written."""
     if not _safe_to_retain(code, dataset_path):
         return None
-    directory = DEFAULT_CAPTURE_DIR
-    expected_parent = PROJECT_ROOT / "eval" / "results"
-    if directory.parent.resolve() != expected_parent.resolve() or expected_parent.is_symlink():
-        return None
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if directory.is_symlink():
-        return None
-    os.chmod(directory, 0o700)
     code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
     artifact = {
         "schema_version": 1,
@@ -111,19 +143,29 @@ def capture_failed_code(code: str, dataset_path: str | Path, *, diagnostics: dic
         "diagnostics": _sanitize_diagnostics(diagnostics),
         "code": code,
     }
-    target = directory / f"{code_hash}.json"
+    filename = f"{code_hash}.json"
+    dir_fd = None
+    fd = None
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
+        dir_fd = _open_capture_dir(create=True)
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                     0o600, dir_fd=dir_fd)
+        os.fchmod(fd, 0o600)
+    except (FileExistsError, OSError):
+        if dir_fd is not None:
+            os.close(dir_fd)
         return None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(artifact, handle, indent=2)
             handle.write("\n")
     except Exception:
-        target.unlink(missing_ok=True)
+        os.unlink(filename, dir_fd=dir_fd)
         raise
-    return target
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    return DEFAULT_CAPTURE_DIR / filename
 
 
 def classify_replay_code(code: str, dataset_path: str | Path) -> dict:
@@ -164,11 +206,19 @@ def replay_captured_code(artifact_path: str | Path) -> dict:
 
     try:
         path = Path(artifact_path)
-        if (path.is_symlink() or path.resolve().parent != DEFAULT_CAPTURE_DIR.resolve()
-                or stat.S_IMODE(path.parent.stat().st_mode) & 0o077
-                or stat.S_IMODE(path.stat().st_mode) & 0o077):
+        if (not re.fullmatch(r"[0-9a-f]{64}\.json", path.name)
+                or path.parent.resolve() != DEFAULT_CAPTURE_DIR.resolve()):
             return {"status": "rejected", "failure_category": "capture_integrity_or_safety_check_failed"}
-        artifact = json.loads(path.read_text(encoding="utf-8"))
+        dir_fd = _open_capture_dir(create=False)
+        try:
+            artifact_fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+            if stat.S_IMODE(os.fstat(artifact_fd).st_mode) & 0o077:
+                os.close(artifact_fd)
+                return {"status": "rejected", "failure_category": "capture_integrity_or_safety_check_failed"}
+            with os.fdopen(artifact_fd, "r", encoding="utf-8") as handle:
+                artifact = json.load(handle)
+        finally:
+            os.close(dir_fd)
         code = artifact["code"]
         if (artifact.get("schema_version") != 1 or artifact.get("dataset") != "sales"
                 or artifact.get("freeze_id") != "seed0-v1"
