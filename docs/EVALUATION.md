@@ -105,3 +105,15 @@ No successful real Gemini sales report is currently available, so real-model acc
 ## Optional bounded Gemini transient retry
 
 Bounded Free Tier execution defaults to no transient retries. `--retry-gemini-transient-once` opts in to at most one additional attempt for HTTP 503 or 504 only. Each attempt reserves independently against the same project/reset-day ledger before it can start; a failed or interrupted reservation is retained. The persistent four-attempt ceiling applies across planning, analysis, narration, repairs and retries. Retry backoff is at least 15 seconds, and the shared ledger enforces at least 15 seconds between all request starts. SDK retries and Gemini automatic continuation remain disabled. HTTP 429, other HTTP errors, local guard failures, validation failures and sandbox failures are not retried. This local control does not establish provider-side billing or quota guarantees.
+
+## Opt-in failed-code diagnostics
+
+The evaluation CLI accepts `--capture-failed-analysis-code` only when the selected input is the frozen sales dataset. Capture is off by default. The helper verifies the frozen file hash, screens code with the existing static policy, and refuses sensitive-looking content or string/numeric literals found in frozen rows. Accepted artifacts are written under `eval/results/.failed-code-captures/` with directory/file modes `0700`/`0600`; `eval/results/` is Git-ignored. The JSON contains code and allowlisted failure metadata only, not provider prompts, dataset rows, environment values, results, or raw exception text. Unsafe or uncertain captures are refused. This is heuristic privacy screening, not proof of non-disclosure.
+
+Replay an accepted artifact offline through the same cleaned frozen-sales input and existing sandbox:
+
+```bash
+.venv/bin/python -m eval.replay_sandbox eval/results/.failed-code-captures/<code-sha256>.json
+```
+
+Replay output contains sanitized status/category metadata only. It does not contact a provider or return computed result values. Historical failures whose generated code was not captured cannot be reconstructed by this mechanism.

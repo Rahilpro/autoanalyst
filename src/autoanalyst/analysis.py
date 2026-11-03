@@ -142,7 +142,8 @@ def _register_facts(step_id: str, title: str, result: dict, ledger: FactLedger) 
 
 
 def execute_steps(steps: list[dict], dataset_path: Path, ledger: FactLedger, llm: BaseLLM, profile_view: dict,
-                  settings: Settings) -> list[StepOutcome]:
+                  settings: Settings, *, capture_failed_analysis_code: bool = False,
+                  capture_source_path: Path | None = None) -> list[StepOutcome]:
     outcomes: list[StepOutcome] = []
     for step in steps:
         code, attempts, res = step["code"], 0, None
@@ -169,6 +170,15 @@ def execute_steps(steps: list[dict], dataset_path: Path, ledger: FactLedger, llm
                 provider_repair_failed=diagnostics.get("provider_repair_failed", False),
             )
             diagnostics["analysis_code_sha256"] = hashlib.sha256(code.encode("utf-8")).hexdigest()
+            if capture_failed_analysis_code:
+                from .sandbox_diagnostics import capture_failed_code
+
+                try:
+                    captured = capture_failed_code(code, capture_source_path or dataset_path,
+                                                   diagnostics=diagnostics)
+                    diagnostics["code_capture_status"] = "captured" if captured else "refused"
+                except Exception:
+                    diagnostics["code_capture_status"] = "failed"
             if res.blocked or attempts > settings.max_step_repairs:
                 break  # blocked code is never "repaired": that would invite probing the sandbox
             try:

@@ -69,7 +69,8 @@ def run_dir(settings: Settings, run_id: str) -> Path:
 
 
 def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, goal: str = DEFAULT_GOAL,
-                 llm: BaseLLM | None = None, repair: bool = True, run_id: str | None = None) -> dict:
+                 llm: BaseLLM | None = None, repair: bool = True, run_id: str | None = None,
+                 capture_failed_analysis_code: bool = False) -> dict:
     settings = settings or Settings.from_env()
     input_path = Path(input_path)
     run_id = run_id or time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
@@ -122,7 +123,9 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
         with tracked_stage("plan"):
             steps = plan_steps(llm, view, issue_dicts, goal, settings)
         with tracked_stage("execute"):
-            outcomes = execute_steps(steps, analysis_path, ledger, llm, view, settings)
+            outcomes = execute_steps(steps, analysis_path, ledger, llm, view, settings,
+                                     capture_failed_analysis_code=capture_failed_analysis_code,
+                                     capture_source_path=input_path)
         with tracked_stage("narrate_verify"):
             result = narrate(llm, ledger, issue_dicts, goal, settings, repair=repair)
         verification, raw_verification = result["verification"], result["raw_verification"]
@@ -214,6 +217,8 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
                 code_hash = step_failure.get("analysis_code_sha256")
                 if isinstance(code_hash, str) and re.fullmatch(r"[0-9a-f]{64}", code_hash):
                     failure["step_failure"]["analysis_code_sha256"] = code_hash
+                if step_failure.get("code_capture_status") in {"captured", "refused", "failed"}:
+                    failure["step_failure"]["code_capture_status"] = step_failure["code_capture_status"]
         if timings:
             failure["stage_timings"] = timings
         if llm is not None:

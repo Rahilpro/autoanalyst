@@ -381,7 +381,7 @@ def _base_row(dataset: str, provider: str, model_id: str, repair: bool, seed: in
 
 def run_condition(dataset: str, provider: str, model: str | None, repair: bool, seed: int, repeat: int,
                   base: Settings, *, experiment_id: str = "offline", output_dir: str | Path | None = None,
-                  on_update=None) -> dict:
+                  on_update=None, capture_failed_analysis_code: bool = False) -> dict:
     provider_name = provider.split(":", 1)[0]
     if provider_name in PRICED_PROVIDERS and (
             output_dir is None or base.experiment_budget_path is None or base.experiment_budget_usd is None or
@@ -425,7 +425,11 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
                 gemini_free_tier_attestation=base.gemini_free_tier_attestation,
                 gemini_bounded_pilot_attestation=base.gemini_bounded_pilot_attestation,
             )
-            run = run_pipeline(source, configured, repair=repair, run_id=run_id)
+            if capture_failed_analysis_code:
+                run = run_pipeline(source, configured, repair=repair, run_id=run_id,
+                                   capture_failed_analysis_code=True)
+            else:
+                run = run_pipeline(source, configured, repair=repair, run_id=run_id)
         except Exception as exc:
             elapsed = time.perf_counter() - started
             try:
@@ -453,7 +457,7 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             step_failure = failure.get("step_failure", {})
             diagnostic_keys = ("step_id", "error_category", "safe_exception_type", "sandbox_blocked",
                                "repair_attempted", "provider_repair_failed", "sandbox_phase",
-                               "analysis_line", "analysis_code_sha256")
+                               "analysis_line", "analysis_code_sha256", "code_capture_status")
             diagnostics = ({key: step_failure[key] for key in diagnostic_keys if key in step_failure}
                            if isinstance(step_failure, dict) else {})
             row.update({
@@ -692,6 +696,8 @@ def main(argv=None) -> int:
                     help="maximum provider request attempts across all models and repair/retry calls")
     ap.add_argument("--retry-gemini-transient-once", action="store_true",
                     help="bounded Gemini Free Tier only: opt in to one retry for HTTP 503/504 (still within the four-attempt cap)")
+    ap.add_argument("--capture-failed-analysis-code", action="store_true",
+                    help="opt in to screened local capture of failed code from frozen sales only")
     ap.add_argument("--continue-budget-from", help="copy prior budget.json into this new experiment (settings must match)")
     ap.add_argument("--validate-pilot-manifest", action="store_true",
                     help="validate the prepared manifest offline and exit")
@@ -802,6 +808,8 @@ def main(argv=None) -> int:
         )
     elif args.retry_gemini_transient_once:
         raise SystemExit("--retry-gemini-transient-once requires bounded Gemini Free Tier mode")
+    if args.capture_failed_analysis_code and datasets != ["sales"]:
+        raise SystemExit("failed-code capture is restricted to the frozen sales dataset")
     if args.gemini_free_tier_attestation:
         if (datasets != ["sales"] or providers != ["gemini"] or
                 model_ids.get("gemini") not in GEMINI_FREE_TIER_MODELS or args.repeats != 1 or
@@ -925,8 +933,10 @@ def main(argv=None) -> int:
     stopped_on_failure = False
     for dataset, provider, model, repair, repeat in itertools.product(
             datasets, providers, models, [True] if args.no_ablation else [True, False], range(args.repeats)):
-        row = run_condition(dataset, provider, model or None, repair, 0, repeat, base,
-                            experiment_id=out.name, output_dir=out, on_update=persist_progress)
+        condition_args = {"experiment_id": out.name, "output_dir": out, "on_update": persist_progress}
+        if args.capture_failed_analysis_code:
+            condition_args["capture_failed_analysis_code"] = True
+        row = run_condition(dataset, provider, model or None, repair, 0, repeat, base, **condition_args)
         row["git_revision"] = revisions
         coverage = row.get("insight_coverage")
         coverage_text = f"{coverage:.2f}" if coverage is not None else "n/a"

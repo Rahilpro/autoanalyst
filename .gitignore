@@ -16,6 +16,7 @@ data/
 
 # Generated evaluation results
 eval/results/
+eval/results/.failed-code-captures/
 
 # Generated Graphify index
 graphify-out/
