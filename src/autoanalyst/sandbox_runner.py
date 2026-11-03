@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sys
+import traceback
 
 payload = json.loads(sys.stdin.read())
 CODE, DATASET = payload["code"], payload["dataset"]
@@ -197,12 +198,17 @@ def main():
     sys.stdout = io.StringIO()
     g = {"__builtins__": SAFE_BUILTINS, "pd": pd, "np": np, "math": math, "statistics": statistics,
          "datetime": datetime, "collections": collections, "stats": scipy.stats, "df": df.copy()}
+    phase = "analysis_code"
     try:
         compiled = compile(CODE, "<analysis>", "exec")
         _ARMED = True
         exec(compiled, g)  # noqa: S102 - the point of this module
         _ARMED = False
-        out = {"ok": True, "result": _normalise_result(g.get("RESULT")), "chart": _normalise_chart(g.get("CHART"))}
+        phase = "result_normalization"
+        result = _normalise_result(g.get("RESULT"))
+        phase = "chart_normalization"
+        chart = _normalise_chart(g.get("CHART"))
+        out = {"ok": True, "result": result, "chart": chart}
     except BaseException as exc:  # noqa: BLE001
         _ARMED = False
         message = str(exc)
@@ -220,7 +226,19 @@ def main():
                 safe_details = "sandbox blocked: file write"
             else:
                 safe_details = "sandbox blocked: access denied"
-        out = {"ok": False, "error": f"{type(exc).__name__}: {safe_details}"}
+        safe_type = type(exc).__name__
+        if not isinstance(safe_type, str) or not safe_type.isidentifier() or not safe_type[:1].isupper():
+            safe_type = None
+        frames = [frame for frame in traceback.extract_tb(exc.__traceback__) if frame.filename == "<analysis>"]
+        analysis_line = frames[-1].lineno if frames else None
+        if isinstance(analysis_line, bool) or not isinstance(analysis_line, int) or not 1 <= analysis_line <= 10_000:
+            analysis_line = None
+        out = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {safe_details}",
+            "diagnostics": {"safe_exception_type": safe_type, "sandbox_phase": phase,
+                            "analysis_line": analysis_line},
+        }
     finally:
         sys.stdout = real_stdout
     real_stdout.write("\n__AA_RESULT__" + json.dumps(out) + "\n")

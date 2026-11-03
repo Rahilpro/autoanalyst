@@ -452,7 +452,8 @@ def run_condition(dataset: str, provider: str, model: str | None, repair: bool, 
             no_request = usage_status == "not_requested"
             step_failure = failure.get("step_failure", {})
             diagnostic_keys = ("step_id", "error_category", "safe_exception_type", "sandbox_blocked",
-                               "repair_attempted", "provider_repair_failed")
+                               "repair_attempted", "provider_repair_failed", "sandbox_phase",
+                               "analysis_line", "analysis_code_sha256")
             diagnostics = ({key: step_failure[key] for key in diagnostic_keys if key in step_failure}
                            if isinstance(step_failure, dict) else {})
             row.update({

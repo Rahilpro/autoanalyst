@@ -88,6 +88,22 @@ def test_sandbox_error_redacts_dataset_values(tmp_path):
     assert "person@example.test" not in result.error
 
 
+@pytest.mark.parametrize(("code", "phase", "line"), [
+    ("raise TypeError('SENSITIVE_EXCEPTION_TEXT')", "analysis_code", 1),
+    ("RESULT={'ok': 1}\nCHART=[]", "chart_normalization", None),
+])
+def test_runtime_error_exposes_only_exception_type_phase_and_generated_line(dataset, code, phase, line):
+    result = run_code(code, dataset)
+
+    assert not result.ok and not result.blocked
+    assert result.meta == {
+        "safe_exception_type": "TypeError", "sandbox_phase": phase,
+        **({"analysis_line": line} if line is not None else {}),
+    }
+    assert "SENSITIVE_EXCEPTION_TEXT" not in result.error + json.dumps(result.meta)
+    assert "SENSITIVE_EXCEPTION_TEXT" not in result.error
+
+
 # NEW: Ensure the sandbox cannot read other files beside the dataset.
 def test_runtime_blocks_sibling_dataset_files(dataset, tmp_path):
     """Generated code must not read neighboring files in the dataset directory."""

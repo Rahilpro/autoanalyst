@@ -95,5 +95,17 @@ def run_code(code: str, dataset_path: str | Path, *, timeout_s: int = 20, memory
                              duration_s=dur)
     data = json.loads(out.rsplit(MARKER, 1)[1].strip().splitlines()[0])
     if not data.get("ok"):
-        return SandboxResult(False, error=data.get("error", "unknown error"), duration_s=dur)
+        raw_meta = data.get("diagnostics", {})
+        meta = {}
+        if isinstance(raw_meta, dict):
+            safe_type = raw_meta.get("safe_exception_type")
+            phase = raw_meta.get("sandbox_phase")
+            line = raw_meta.get("analysis_line")
+            if isinstance(safe_type, str) and safe_type.isidentifier() and safe_type[:1].isupper():
+                meta["safe_exception_type"] = safe_type[:64]
+            if phase in {"analysis_code", "result_normalization", "chart_normalization"}:
+                meta["sandbox_phase"] = phase
+            if isinstance(line, int) and not isinstance(line, bool) and 1 <= line <= 10_000:
+                meta["analysis_line"] = line
+        return SandboxResult(False, error=data.get("error", "unknown error"), duration_s=dur, meta=meta)
     return SandboxResult(True, result=data["result"], chart=data.get("chart"), duration_s=dur)

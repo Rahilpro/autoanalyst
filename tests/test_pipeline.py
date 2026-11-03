@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -140,7 +141,9 @@ def test_s4_sandbox_failure_and_repair_503_are_persisted_safely(sales_csv, setti
     def sandbox(code, *_args, **_kwargs):
         executed.append(code)
         if code == "S4":
-            return SandboxResult(False, error="KeyError: synthetic missing field", duration_s=0.01)
+            return SandboxResult(False, error="TypeError: secret text redacted", duration_s=0.01,
+                                 meta={"safe_exception_type": "TypeError", "sandbox_phase": "analysis_code",
+                                       "analysis_line": 7})
         return SandboxResult(True, result={"count": 1}, duration_s=0.01)
 
     monkeypatch.setattr("autoanalyst.analysis.run_code", sandbox)
@@ -177,10 +180,13 @@ def test_s4_sandbox_failure_and_repair_503_are_persisted_safely(sales_csv, setti
     assert failure["stage"] == "execute" and failure["http_status"] == 503
     assert failure["step_failure"] == {
         "step_id": "S4", "error_category": "sandbox_execution_failure",
-        "safe_exception_type": "KeyError", "sandbox_blocked": False,
+        "safe_exception_type": "TypeError", "sandbox_blocked": False,
+        "sandbox_phase": "analysis_code", "analysis_line": 7,
+        "analysis_code_sha256": hashlib.sha256(b"S4").hexdigest(),
         "repair_attempted": True, "provider_repair_failed": True,
     }
     assert "SECRET_SENTINEL" not in stored["meta_json"]
+    assert "secret text redacted" not in stored["meta_json"]
     assert store.get_audit(settings.db_path, run_id)[-1]["action"] == "run_failed"
     assert stored["tokens_in"] is None and stored["tokens_out"] is None and stored["cost_usd"] is None
     assert metadata["failure"]["usage"]["usage_status"] == "unknown"
@@ -216,6 +222,7 @@ def test_repair_provider_failure_carries_only_sanitized_step_diagnostics(setting
     assert failure.value.step_failure == {
         "step_id": "S4", "error_category": "sandbox_execution_failure",
         "safe_exception_type": "KeyError", "sandbox_blocked": False,
+        "analysis_code_sha256": hashlib.sha256(b"bad code").hexdigest(),
         "repair_attempted": True, "provider_repair_failed": True,
     }
     assert "sensitive-row-value-291" not in json.dumps(failure.value.step_failure)

@@ -205,6 +205,15 @@ def run_pipeline(input_path: str | Path, settings: Settings | None = None, *, go
                     "repair_attempted": step_failure.get("repair_attempted") is True,
                     "provider_repair_failed": step_failure.get("provider_repair_failed") is True,
                 }
+                phase = step_failure.get("sandbox_phase")
+                if phase in {"analysis_code", "result_normalization", "chart_normalization"}:
+                    failure["step_failure"]["sandbox_phase"] = phase
+                line = step_failure.get("analysis_line")
+                if isinstance(line, int) and not isinstance(line, bool) and 1 <= line <= 10_000:
+                    failure["step_failure"]["analysis_line"] = line
+                code_hash = step_failure.get("analysis_code_sha256")
+                if isinstance(code_hash, str) and re.fullmatch(r"[0-9a-f]{64}", code_hash):
+                    failure["step_failure"]["analysis_code_sha256"] = code_hash
         if timings:
             failure["stage_timings"] = timings
         if llm is not None:

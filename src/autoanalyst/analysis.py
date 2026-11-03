@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -70,7 +71,9 @@ def _step_failure_diagnostics(step_id: str, result, *, repair_attempted: bool = 
     error_line = (result.error or "").splitlines()[0].strip()
     error_type = error_line.split(":", 1)[0].strip()
     match = re.fullmatch(r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Z][A-Za-z0-9_]{0,63})", error_type)
-    safe_type = match.group(1) if match else None
+    safe_type = result.meta.get("safe_exception_type") if isinstance(result.meta, dict) else None
+    if not isinstance(safe_type, str) or not re.fullmatch(r"[A-Z][A-Za-z0-9_]{0,63}", safe_type):
+        safe_type = match.group(1) if match else None
     lowered = error_line.lower()
     if result.blocked:
         category = "sandbox_blocked"
@@ -80,7 +83,7 @@ def _step_failure_diagnostics(step_id: str, result, *, repair_attempted: bool = 
         category = "invalid_generated_code"
     else:
         category = "sandbox_execution_failure"
-    return {
+    diagnostics = {
         "step_id": step_id,
         "error_category": category,
         "safe_exception_type": safe_type,
@@ -88,6 +91,14 @@ def _step_failure_diagnostics(step_id: str, result, *, repair_attempted: bool = 
         "repair_attempted": bool(repair_attempted),
         "provider_repair_failed": bool(provider_repair_failed),
     }
+    meta = result.meta if isinstance(result.meta, dict) else {}
+    phase = meta.get("sandbox_phase")
+    if phase in {"analysis_code", "result_normalization", "chart_normalization"}:
+        diagnostics["sandbox_phase"] = phase
+    line = meta.get("analysis_line")
+    if isinstance(line, int) and not isinstance(line, bool) and 1 <= line <= 10_000:
+        diagnostics["analysis_line"] = line
+    return diagnostics
 
 
 def _safe_step_error_summary(diagnostics: dict) -> str:
@@ -157,6 +168,7 @@ def execute_steps(steps: list[dict], dataset_path: Path, ledger: FactLedger, llm
                 repair_attempted=diagnostics.get("repair_attempted", False),
                 provider_repair_failed=diagnostics.get("provider_repair_failed", False),
             )
+            diagnostics["analysis_code_sha256"] = hashlib.sha256(code.encode("utf-8")).hexdigest()
             if res.blocked or attempts > settings.max_step_repairs:
                 break  # blocked code is never "repaired": that would invite probing the sandbox
             try:
