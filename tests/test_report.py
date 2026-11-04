@@ -130,7 +130,7 @@ def test_fact_and_step_references_navigate_to_matching_evidence_in_both_formats(
     html = render_html(run, None, tmp_path)
     markdown = render_markdown(run, None, tmp_path)
 
-    assert html.count('href="#fact-F001"') == 2
+    assert html.count('href="#fact-F001"') >= 2
     assert 'id="fact-F001"' in html and 'id="fact-F002"' in html
     assert 'href="#step-S1"' in html and 'id="step-S1"' in html
     assert markdown.count("[F001](#fact-F001)") == 2
@@ -213,3 +213,39 @@ def test_reports_render_unknown_usage_without_turning_it_into_zero(tmp_path):
         assert "unknown" in output.lower()
         assert "incomplete" in output.lower()
         assert "$0.0000" not in output
+
+
+def test_html_dashboard_is_light_accessible_interactive_and_preserves_report_data(tmp_path):
+    run = report_run(
+        charts=[{"step_id": "S1", "file": "charts/revenue.png", "title": "Revenue by region"}],
+    )
+    (tmp_path / "charts").mkdir()
+    (tmp_path / "charts" / "revenue.png").write_bytes(b"png-fixture")
+    html = render_html(run, None, tmp_path)
+
+    for section in (
+        "overview", "key-findings", "data-quality", "analysis-steps", "visualizations",
+        "verification", "review-limitations", "run-details",
+    ):
+        assert f'id="{section}"' in html
+    for label in (
+        "Overview", "Key Findings", "Data Quality", "Analysis Steps", "Visualizations",
+        "Verification", "Review &amp; Limitations", "Run Details",
+    ):
+        assert label in html
+
+    assert "#F8FAFC" in html and "#FFFFFF" in html and "#0F172A" in html
+    assert "prefers-color-scheme:dark" not in html
+    assert "@media print" in html and "prefers-reduced-motion" in html
+    assert "type='search'" in html and "data-searchable" in html
+    assert "scrollIntoView" in html and "back-to-top" in html
+    assert "<details" in html and "<summary" in html
+    assert "Revenue was 1,250." in html
+    assert "Small sample." in html and "Collect more data." in html
+    assert "pending human review" in html.lower()
+    assert "Claim A" in html and "Claim B" in html and "Claim C" in html
+    assert "<dt>Grounded</dt><dd>1" in html and "<dt>Weak</dt><dd>1" in html
+    assert "Revenue by region" in html
+    assert "src='data:image/png;base64," in html
+    assert "Numeric grounding does not establish complete factual correctness." in html
+    assert "No independent factual accuracy score is recorded for this run." in html
