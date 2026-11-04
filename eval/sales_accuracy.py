@@ -16,8 +16,26 @@ ABS_TOLERANCE = 0.01
 REL_TOLERANCE = 0.001
 NUMBER_RE = re.compile(r"(?<![\w])\$?(-?\d[\d,]*(?:\.\d+)?)(%?)")
 SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
-CAUSAL_RE = re.compile(r"\b(caus(?:e|es|ed|al)|because|therefore|led to|result(?:s|ed) in|impact(?:s|ed)?|driv(?:e|es|en))\b", re.I)
+CAUSAL_RE = re.compile(r"\b(caus(?:e|es|ed|al)|because|therefore|led to|result(?:s|ed) in|impact(?:s|ed)?|driv(?:e|s|er|ers|en))\b", re.I)
 COMPARISON_RE = re.compile(r"\b(higher|lower|greater|less|more|fewer|exceeded|outperformed)\b", re.I)
+ATOMIC_METRIC_LABELS = (
+    "regional_revenue", "regional_avg_order_val", "top_5pct_order_count",
+    "top_orders_by_region", "top_5pct_revenue_share_pct", "exact_match_orders",
+    "large_discrepancy_orders", "mean_revenue_difference", "max_positive_diff",
+    "max_negative_diff", "monthly_revenue", "category_revenue_share",
+    "category_avg_order_value", "discount_status_order_count",
+    "discount_status_avg_revenue",
+)
+ATOMIC_METRIC_RE = re.compile(
+    rf"(?<![\w])(?P<metric>{'|'.join(sorted(ATOMIC_METRIC_LABELS, key=len, reverse=True))})(?![\w])"
+    r"\s*(?:\[(?P<entity>[^\]]+)\])?\s*(?:was|is|=)\s*"
+    r"(?P<value>-?\$?\d[\d,]*(?:\.\d+)?%?)", re.I,
+)
+MONTH_EXTREME_RE = re.compile(
+    r"(?P<metric>lowest_revenue_month|highest_revenue_month)\s+(?:was|is)\s+(?P<value>20\d{2}-\d{2})\b", re.I,
+)
+IQR_OUTLIER_RE = re.compile(r"(?P<value>\d[\d,]*)\s+IQR outliers? in (?P<entity>revenue|unit price)\b", re.I)
+FOLLOWED_MONTH_RE = re.compile(r"\bfollowed by monthly_revenue\s+\[(?P<month>20\d{2}-\d{2})\]", re.I)
 
 
 def _metric(value, *, unit, definition, filters=None, grouping_keys=None, methodology):
@@ -62,7 +80,41 @@ def build_sales_ground_truth(dataset_path: str | Path | None = None) -> dict:
         monthly_change[str(month)] = (None if prior is None else
                                       round(float((value - prior) / prior * 100), 4))
         prior = value
+    missing_discount_count = int(work["discount_pct"].isna().sum())
+    missing_discount_pct = round(missing_discount_count / len(work) * 100, 6)
+    category_revenue = work.groupby("product_category", sort=True)["revenue"].sum()
+    category_shares = {str(key): round(float(value / work["revenue"].sum() * 100), 2)
+                       for key, value in category_revenue.items()}
+    discount_status = work["discount_pct"].map(
+        lambda value: "Missing" if pd.isna(value) else "No Discount" if value == 0 else "Discounted"
+    )
+    discount_frame = work.assign(discount_status=discount_status)
+    discount_groups = discount_frame.groupby("discount_status", sort=True)
+    discount_counts = {str(key): int(group["order_id"].nunique()) for key, group in discount_groups}
+    discount_average_revenue = {str(key): round(float(group["revenue"].mean()), 2)
+                                for key, group in discount_groups}
+    revenue_95th = float(work["revenue"].quantile(0.95))
+    high_value = work.loc[work["revenue"] >= revenue_95th]
+    expected_revenue = (work["units"] * work["unit_price"] *
+                        (1.0 - work["discount_pct"].fillna(0) / 100.0)).round(2)
+    revenue_diff = (work["revenue"] - expected_revenue).round(2)
+    generator_months = (dates.dt.year - 2023) * 12 + dates.dt.month - 1
+    generator_multiplier = work["region"].map(
+        {"North": 1.0, "South": 0.9, "East": 1.05, "West": 1.35}
+    ) * (1 + 0.015 * generator_months)
+    generator_revenue = (work["units"] * work["unit_price"] * generator_multiplier).round(2)
+    generator_diff = (work["revenue"] - generator_revenue).round(2)
+    iqr_counts = {}
+    for column in ("revenue", "unit_price"):
+        q1, q3 = work[column].quantile([0.25, 0.75])
+        iqr = q3 - q1
+        iqr_counts[column] = int(((work[column] < q1 - 1.5 * iqr) |
+                                  (work[column] > q3 + 1.5 * iqr)).sum())
+    month_extrema = {"lowest_revenue_month": str(monthly_revenue.idxmin()),
+                     "highest_revenue_month": str(monthly_revenue.idxmax())}
     metrics = {
+        "record_count": _metric(int(len(work)), unit="rows",
+                                 definition="Number of records in the frozen CSV.", methodology="pandas len(frame)"),
         "total_revenue": _metric(round(float(work["revenue"].sum()), 2), unit="USD",
                                   definition="Sum of the revenue column across all rows.", methodology="pandas sum(revenue), rounded to cents"),
         "transaction_count": _metric(orders, unit="orders",
@@ -84,8 +136,49 @@ def build_sales_ground_truth(dataset_path: str | Path | None = None) -> dict:
                                                definition="Month-over-month revenue percentage change; first month has no prior month.",
                                                grouping_keys=["order_date month"],
                                                methodology="(current month revenue - previous month revenue) / previous month revenue * 100, rounded to 4 decimals"),
-        "missing_discount_count": _metric(int(work["discount_pct"].isna().sum()), unit="rows",
+        "missing_discount_count": _metric(missing_discount_count, unit="rows",
                                            definition="Rows where discount_pct is missing.", methodology="pandas isna(discount_pct).sum()"),
+        "missing_discount_pct": _metric(missing_discount_pct, unit="percent",
+                                         definition="Share of rows where discount_pct is missing.",
+                                         methodology="missing discount_pct rows / total rows * 100, rounded to 6 decimals"),
+        "category_revenue_share_pct": _metric(category_shares, unit="percent",
+                                               definition="Category revenue as a percent of total row revenue.",
+                                               grouping_keys=["product_category"],
+                                               methodology="category sum(revenue) / total sum(revenue) * 100, rounded to cents"),
+        "discount_status_performance": _metric({
+            key: {"transaction_count": discount_counts[key], "average_revenue": discount_average_revenue[key]}
+            for key in discount_counts
+        }, unit="orders, USD/order", definition="Distinct order counts and mean row revenue by discount status.",
+            grouping_keys=["discount_status"],
+            methodology="discount_pct > 0 = Discounted; 0 = No Discount; NA = Missing; pandas groupby"),
+        "high_value_orders": _metric({
+            "threshold_revenue": round(revenue_95th, 2), "count": int(len(high_value)),
+            "revenue_share_pct": round(float(high_value["revenue"].sum() / work["revenue"].sum() * 100), 2),
+            "region_counts": {str(key): int(value) for key, value in high_value.groupby("region").size().items()},
+            "category_counts": {str(key): int(value) for key, value in high_value.groupby("product_category").size().items()},
+        }, unit="rows, percent", definition="Rows at or above the 95th percentile of row revenue and their grouped counts.",
+            grouping_keys=["region", "product_category"],
+            methodology="pandas revenue.quantile(0.95), linear interpolation; retain revenue >= threshold"),
+        "pricing_consistency": _metric({
+            "exact_match_orders": int((revenue_diff.abs() <= 0.05).sum()),
+            "large_discrepancy_orders": int((revenue_diff.abs() > 1.0).sum()),
+            "mean_revenue_difference": round(float(revenue_diff.mean()), 4),
+            "max_positive_diff": round(float(revenue_diff.max()), 2),
+            "max_negative_diff": round(float(revenue_diff.min()), 2),
+        }, unit="orders, USD", definition="Reproducibility check of the stated row-revenue arithmetic rule; not proof of the business definition of revenue.",
+            methodology="expected=(units * unit_price * (1 - discount_pct/100)), discount_pct missing values treated as zero; expected and actual-minus-expected rounded to cents; exact <= $0.05, large discrepancy > $1"),
+        "generator_revenue_reconciliation": _metric({
+            "exact_match_orders": int((generator_diff.abs() <= 0.05).sum()),
+            "large_difference_orders": int((generator_diff.abs() > 1.0).sum()),
+        }, unit="orders", definition="Reconciliation using the deterministic synthetic sales generator's documented regional and month revenue multipliers; the generator then intentionally multiplies 25 planted outlier rows by 12.",
+            methodology="multiplier=region_weight * (1 + 0.015 * ((year-2023)*12 + month-1)); expected=round(units * unit_price * multiplier, 2); compare to revenue using absolute difference > $1. This is a generator reconciliation, not a business-validity judgment."),
+        "iqr_outlier_count": _metric(iqr_counts, unit="rows",
+                                      definition="Outlier row count for each numeric field under the 1.5 IQR rule.",
+                                      grouping_keys=["column"],
+                                      methodology="Pandas linear Q1/Q3; count values below Q1-1.5*IQR or above Q3+1.5*IQR"),
+        "monthly_revenue_extrema": _metric(month_extrema, unit="calendar month",
+                                            definition="Calendar months with minimum and maximum total revenue.",
+                                            methodology="argmin/argmax of pandas monthly revenue sums, chronological index"),
     }
     return {
         "schema_version": 1, "reference_type": "independent_deterministic_pandas",
@@ -124,24 +217,45 @@ def extract_report_claims(narrative: dict) -> list[dict]:
 def _target(text: str, truth: dict):
     lower = text.casefold()
     metrics = truth["metrics"]
+    if ("discount" in lower and any(token in lower for token in ("percent", "percentage", "%", "pct"))):
+        return metrics.get("missing_discount_pct", {}).get("value")
+    if "missing discount" in lower or "missing discount_pct" in lower:
+        return metrics["missing_discount_count"]["value"]
+    if "records" in lower or "rows" in lower:
+        if re.search(r"\b(records|rows)\b", lower) and metrics.get("record_count"):
+            return metrics["record_count"]["value"]
     if "average order value" in lower or re.search(r"\baov\b", lower):
+        for key in ("category_performance", "region_performance"):
+            for entity, values in metrics[key]["value"].items():
+                if re.search(rf"(?<!\w){re.escape(entity.casefold())}(?!\w)", lower):
+                    return values["average_order_value"]
         return metrics["average_order_value"]["value"]
-    if "order" in lower or "transaction" in lower:
-        return metrics["transaction_count"]["value"]
-    if "unit" in lower:
-        return metrics["total_units"]["value"]
-    for key in ("category_performance", "region_performance"):
-        for entity, values in metrics[key]["value"].items():
-            if entity.casefold() in lower:
-                return values["revenue"] if any(w in lower for w in ("revenue", "sales", "sold")) else None
     month_match = re.search(r"\b(20\d{2}-\d{2})\b", lower)
     if month_match and "revenue" in lower and any(
             word in lower for word in ("change", "growth", "increased", "decreased", "up", "down")):
         return metrics["monthly_revenue_change_pct"]["value"].get(month_match.group(1))
     if month_match and "revenue" in lower:
         return metrics["monthly_revenue"]["value"].get(month_match.group(1))
-    if "missing discount" in lower or "missing discount_pct" in lower:
-        return metrics["missing_discount_count"]["value"]
+    if "share" in lower and "category" in lower:
+        for entity, value in metrics.get("category_revenue_share_pct", {}).get("value", {}).items():
+            if re.search(rf"(?<!\w){re.escape(entity.casefold())}(?!\w)", lower):
+                return value
+    for key in ("category_performance", "region_performance"):
+        for entity, values in metrics[key]["value"].items():
+            if not re.search(rf"(?<!\w){re.escape(entity.casefold())}(?!\w)", lower):
+                continue
+            if "unit" in lower:
+                return values["units"]
+            if "order" in lower or "transaction" in lower:
+                return values["transaction_count"]
+            if any(w in lower for w in ("revenue", "sales", "sold")):
+                return values["revenue"]
+    if "average order value" in lower or re.search(r"\baov\b", lower):
+        return metrics["average_order_value"]["value"]
+    if "order" in lower or "transaction" in lower:
+        return metrics["transaction_count"]["value"]
+    if "unit" in lower:
+        return metrics["total_units"]["value"]
     if re.search(r"\b(total|overall)\b", lower) and any(w in lower for w in ("revenue", "sales")):
         return metrics["total_revenue"]["value"]
     return None
@@ -225,12 +339,271 @@ def evaluate_report_claims(claims: list[dict], ground_truth: dict) -> dict:
     }
 
 
+def _atomic_reference(metrics: dict, label: str, entity: str | None):
+    def normalize(value):
+        return re.sub(r"[_\s]+", " ", str(value).strip().casefold())
+
+    group = {
+        "regional_revenue": ("region_performance", "revenue", "numeric"),
+        "regional_avg_order_val": ("region_performance", "average_order_value", "numeric"),
+        "top_orders_by_region": ("high_value_orders", "region_counts", "numeric"),
+        "category_revenue_share": ("category_revenue_share_pct", None, "percent"),
+        "category_avg_order_value": ("category_performance", "average_order_value", "numeric"),
+        "discount_status_order_count": ("discount_status_performance", "transaction_count", "numeric"),
+        "discount_status_avg_revenue": ("discount_status_performance", "average_revenue", "numeric"),
+    }
+    if label in group:
+        metric, field, unit = group[label]
+        values = metrics.get(metric, {}).get("value", {})
+        if field == "region_counts":
+            values = values.get("region_counts", {})
+            field = "numeric"
+        key = next((name for name in values if entity and normalize(name) == normalize(entity)), None)
+        if key is None:
+            return None, f"metrics.{metric}[{entity}]", unit, "entity is missing from independent grouped reference"
+        value = values[key] if field in (None, "numeric") else values[key].get(field)
+        suffix = f".{field}" if field not in (None, "numeric") else ""
+        method = metrics[metric].get("methodology", "grouped frozen-CSV reference")
+        return value, f"metrics.{metric}.value[{key}]{suffix}", unit, method
+
+    scalar = {
+        "top_5pct_order_count": ("high_value_orders", "count", "numeric"),
+        "top_5pct_revenue_share_pct": ("high_value_orders", "revenue_share_pct", "percent"),
+        "exact_match_orders": ("pricing_consistency", "exact_match_orders", "numeric"),
+        "large_discrepancy_orders": ("pricing_consistency", "large_discrepancy_orders", "numeric"),
+        "mean_revenue_difference": ("pricing_consistency", "mean_revenue_difference", "numeric"),
+        "max_positive_diff": ("pricing_consistency", "max_positive_diff", "numeric"),
+        "max_negative_diff": ("pricing_consistency", "max_negative_diff", "numeric"),
+        "monthly_revenue": ("monthly_revenue", entity, "numeric"),
+        "record_count": ("record_count", None, "numeric"),
+        "missing_discount_pct": ("missing_discount_pct", None, "percent"),
+        "missing_discount_count": ("missing_discount_count", None, "numeric"),
+        "iqr_outlier_count": ("iqr_outlier_count", entity, "numeric"),
+    }
+    metric, field, unit = scalar.get(label, (None, None, None))
+    if metric is None or metric not in metrics:
+        return None, f"metrics.{label}", unit, "metric is not present in independent reference"
+    value = metrics[metric]["value"]
+    if field is not None:
+        key = next((name for name in value if normalize(name) == normalize(field)), None) if isinstance(value, dict) else None
+        if key is None:
+            return None, f"metrics.{metric}.value[{field}]", unit, "entity is missing from independent reference"
+        value = value[key]
+        field = key
+    ref = f"metrics.{metric}.value" + (f"[{field}]" if field is not None else "")
+    return value, ref, unit, metrics[metric].get("methodology", "deterministic frozen-CSV calculation")
+
+
+def _atomic_truth(ground_truth: dict) -> dict:
+    """Add reproducible derived metrics in memory; never writes the saved ground-truth file."""
+    required = {"record_count", "missing_discount_pct", "category_revenue_share_pct",
+                "discount_status_performance", "high_value_orders", "pricing_consistency",
+                "generator_revenue_reconciliation", "iqr_outlier_count", "monthly_revenue_extrema"}
+    if required.issubset(ground_truth.get("metrics", {})):
+        return ground_truth
+    computed = build_sales_ground_truth()
+    if computed["dataset_sha256"] != ground_truth.get("dataset_sha256"):
+        return ground_truth
+    enriched = {**ground_truth, "metrics": {**ground_truth.get("metrics", {})}}
+    enriched["metrics"].update({key: computed["metrics"][key] for key in required})
+    return enriched
+
+
+def evaluate_atomic_report_claims(claims: list[dict], ground_truth: dict) -> dict:
+    """Split supported metric-label patterns into separately scored atoms."""
+    truth = _atomic_truth(ground_truth)
+    metrics = truth["metrics"]
+    atoms: list[dict] = []
+    source_rows: list[dict] = []
+
+    def add_numeric(index, item, atom_text, label, entity, raw_value):
+        expected, reference, unit, method = _atomic_reference(metrics, label, entity)
+        raw = raw_value.strip().rstrip(",;:")
+        observed_is_percent = raw.endswith("%")
+        try:
+            observed = float(raw.removeprefix("$").replace(",", "").removesuffix("%"))
+        except ValueError:
+            observed = None
+        # Counts are discrete observations and must match exactly. The general
+        # relative tolerance is for rounded continuous metrics, not integer rows.
+        tolerance = (0 if isinstance(expected, int) and not isinstance(expected, bool) else
+                     max(ABS_TOLERANCE, REL_TOLERANCE * abs(float(expected)))
+                     if isinstance(expected, (int, float)) and not isinstance(expected, bool) else None)
+        pricing_rule_only = label in {
+            "exact_match_orders", "large_discrepancy_orders", "mean_revenue_difference",
+            "max_positive_diff", "max_negative_diff",
+        }
+        if pricing_rule_only and expected is not None and observed is not None:
+            status, reason = (
+                "uncheckable",
+                "value is reproducible under the S5 rule, but that expected-revenue rule differs from the frozen dataset generator's documented rule; this does not establish pricing errors",
+            )
+        elif expected is None or observed is None:
+            status, reason = "uncheckable", method
+        elif observed_is_percent and unit != "percent":
+            status, reason = "uncheckable", "reported percent unit does not match the reference metric unit"
+        elif isinstance(expected, (int, float)) and abs(observed - float(expected)) <= tolerance:
+            status, reason = "correct", "within documented numeric tolerance"
+        elif isinstance(expected, (int, float)):
+            status, reason = "incorrect", "outside documented numeric tolerance"
+        else:
+            status, reason = "uncheckable", "reference value is not numeric"
+        atoms.append({
+            "source_claim_index": index, "section": item.get("section"), "source_text": item.get("text", ""),
+            "text": atom_text, "metric": label, "entity": entity, "reported_value": raw,
+            "reported_numeric_value": observed, "reference_field": reference, "expected_value": expected,
+            "unit": unit, "tolerance": tolerance, "classification": status, "reason": reason,
+            "evidence_method": method, "numeric": True,
+            "conditional_calculation_matches": (
+                bool(abs(observed - float(expected)) <= tolerance)
+                if pricing_rule_only and expected is not None and observed is not None else None
+            ),
+        })
+
+    def add_month(index, item, atom_text, label, month):
+        key = "lowest_revenue_month" if label.casefold().startswith("lowest") else "highest_revenue_month"
+        expected = metrics.get("monthly_revenue_extrema", {}).get("value", {}).get(key)
+        status = "correct" if expected == month else "incorrect" if expected else "uncheckable"
+        atoms.append({
+            "source_claim_index": index, "section": item.get("section"), "source_text": item.get("text", ""),
+            "text": atom_text, "metric": key, "entity": None, "reported_value": month,
+            "reported_numeric_value": None, "reference_field": f"metrics.monthly_revenue_extrema.value.{key}",
+            "expected_value": expected, "unit": "calendar month", "tolerance": None,
+            "classification": status,
+            "reason": ("month matches deterministic monthly revenue argmin/argmax" if status == "correct" else
+                       "month differs from deterministic monthly revenue argmin/argmax" if status == "incorrect" else
+                       "monthly extrema unavailable in the independent reference"),
+            "evidence_method": metrics.get("monthly_revenue_extrema", {}).get("methodology"), "numeric": False,
+        })
+
+    def add_month_rank(index, item, atom_text, month):
+        monthly = metrics.get("monthly_revenue", {}).get("value", {})
+        ranked = sorted(monthly.items(), key=lambda pair: pair[1], reverse=True)
+        expected = ranked[1][0] if len(ranked) > 1 else None
+        status = "correct" if month == expected else "incorrect" if expected else "uncheckable"
+        atoms.append({
+            "source_claim_index": index, "section": item.get("section"), "source_text": item.get("text", ""),
+            "text": atom_text, "metric": "second_highest_revenue_month", "entity": None,
+            "reported_value": month, "reported_numeric_value": None,
+            "reference_field": "metrics.monthly_revenue.value sorted descending [1]",
+            "expected_value": expected, "unit": "calendar month", "tolerance": None,
+            "classification": status,
+            "reason": "month matches the second-highest monthly revenue" if status == "correct" else
+                      "month differs from the second-highest monthly revenue" if status == "incorrect" else
+                      "monthly revenue values are unavailable for ranking",
+            "evidence_method": "descending rank of deterministic monthly revenue sums from frozen CSV",
+            "numeric": False,
+        })
+
+    for index, item in enumerate(claims, 1):
+        text = str(item.get("text", "")).strip()
+        if not text:
+            continue
+        start = len(atoms)
+        for match in MONTH_EXTREME_RE.finditer(text):
+            add_month(index, item, match.group(0), match.group("metric"), match.group("value"))
+        for match in FOLLOWED_MONTH_RE.finditer(text):
+            add_month_rank(index, item, match.group(0), match.group("month"))
+        for match in ATOMIC_METRIC_RE.finditer(text):
+            add_numeric(index, item, match.group(0), match.group("metric").casefold(),
+                        match.group("entity"), match.group("value"))
+
+        if len(atoms) == start:
+            if "discount" in text.casefold() and "missing" in text.casefold() and re.search(
+                    r"(?:percent|percentage|\bpct\b|%)", text, re.I):
+                remainder = re.sub(r"\b20\d{2}-\d{2}(?:-\d{2})?\b", "", text)
+                values = NUMBER_RE.findall(remainder)
+                if len(values) == 1:
+                    add_numeric(index, item, text, "missing_discount_pct", None,
+                                values[0][0] + values[0][1])
+            for match in IQR_OUTLIER_RE.finditer(text):
+                add_numeric(index, item, match.group(0), "iqr_outlier_count", match.group("entity"), match.group("value"))
+            match = re.search(r"(?P<value>\d[\d,]*)\s+orders?\s+(?:have|exhibiting|with)\s+large pricing discrepanc", text, re.I)
+            if not match:
+                match = re.search(r"(?P<value>\d[\d,]*)\s+(?:large pricing discrepancy|large discrepancy) orders?\b", text, re.I)
+            if match:
+                add_numeric(index, item, match.group(0), "large_discrepancy_orders", None, match.group("value"))
+            regions = metrics.get("region_performance", {}).get("value", {})
+            region_pattern = "|".join(re.escape(name) for name in sorted(regions, key=len, reverse=True))
+            regional_high_value = re.search(
+                rf"\b(?P<entity>{region_pattern})\s+(?:region\s+)?(?:to capture|captured|had)\s+"
+                r"(?P<regional>\d[\d,]*)\s+of the\s+(?P<total>\d[\d,]*)\s+top\s+5%\s+high-value orders\b",
+                text, re.I,
+            ) if region_pattern else None
+            if regional_high_value:
+                add_numeric(index, item, regional_high_value.group(0), "top_orders_by_region",
+                            regional_high_value.group("entity"), regional_high_value.group("regional"))
+                add_numeric(index, item, regional_high_value.group(0), "top_5pct_order_count",
+                            None, regional_high_value.group("total"))
+            match = re.search(r"(?P<value>\d[\d,]*)\s+(?:dataset\s+)?records\b", text, re.I)
+            if match:
+                add_numeric(index, item, match.group(0), "record_count", None, match.group("value"))
+
+        if re.search(r"\b(caus(?:e|es|ed|al)|because|therefore|led to|result(?:s|ed) in|impact(?:s|ed)?|driv(?:e|s|er|ers|en)|indicating potential|responsible for|enabling)\b", text, re.I):
+            atoms.append({
+                "source_claim_index": index, "section": item.get("section"), "source_text": text, "text": text,
+                "metric": None, "entity": None, "reported_value": None, "reported_numeric_value": None,
+                "reference_field": None, "expected_value": None, "unit": None, "tolerance": None,
+                "classification": "requires_manual_review",
+                "reason": "causal or interpretive language is not established by descriptive calculations",
+                "evidence_method": None, "numeric": False,
+            })
+        if len(atoms) == start:
+            legacy = evaluate_report_claims([item], truth)["claims"]
+            row = legacy[0] if legacy else {"classification": "uncheckable", "reason": "empty claim"}
+            status = row["classification"] if row["classification"] in {
+                "correct", "incorrect", "correct_comparison", "contradictory_comparison", "requires_manual_review",
+            } else "uncheckable"
+            atoms.append({
+                "source_claim_index": index, "section": item.get("section"), "source_text": text, "text": text,
+                "metric": None, "entity": None, "reported_value": None, "reported_numeric_value": None,
+                "reference_field": None, "expected_value": None, "unit": None, "tolerance": None,
+                "classification": status, "reason": row.get("reason", "claim cannot be mapped deterministically"),
+                "evidence_method": None, "numeric": False,
+            })
+
+        claim_atoms = atoms[start:]
+        classes = [atom["classification"] for atom in claim_atoms]
+        source_status = ("requires_manual_review" if "requires_manual_review" in classes else
+                         "incorrect" if "incorrect" in classes or "contradictory_comparison" in classes else
+                         "uncheckable" if "uncheckable" in classes else "correct")
+        source_rows.append({
+            "source_claim_index": index, "section": item.get("section"), "text": text,
+            "original_claim_classification": item.get("original_classification"),
+            "audited_classification": source_status, "atom_indices": list(range(start, len(atoms))),
+        })
+
+    checked_classes = {"correct", "incorrect", "correct_comparison", "contradictory_comparison"}
+    evaluated = sum(atom["classification"] in checked_classes for atom in atoms)
+    numeric_atoms = [atom for atom in atoms if atom["numeric"]]
+    checked_numeric = [atom for atom in numeric_atoms if atom["classification"] in {"correct", "incorrect"}]
+    numeric_correct = sum(atom["classification"] == "correct" for atom in checked_numeric)
+    return {
+        "total_claims": len(atoms), "evaluated_claims": evaluated,
+        "correct_claims": sum(atom["classification"] in {"correct", "correct_comparison"} for atom in atoms),
+        "incorrect_claims": sum(atom["classification"] in {"incorrect", "contradictory_comparison"} for atom in atoms),
+        "uncheckable_claims": sum(atom["classification"] == "uncheckable" for atom in atoms),
+        "manual_review_claims": sum(atom["classification"] == "requires_manual_review" for atom in atoms),
+        "numeric_claims_total": len(numeric_atoms), "numeric_claims_evaluated": len(checked_numeric),
+        "numeric_correct_claims": numeric_correct,
+        "numeric_accuracy_checked": numeric_correct / len(checked_numeric) if checked_numeric else None,
+        "claim_coverage": evaluated / len(atoms) if atoms else None,
+        "contradictory_comparisons": sum(atom["classification"] == "contradictory_comparison" for atom in atoms),
+        "claims": atoms, "source_claims": source_rows,
+        "accuracy_denominator_note": (
+            "Numeric accuracy = correct directly checked numeric atoms / all checked numeric atoms. "
+            "Claim coverage = evaluated numeric/comparison atoms / all audited atoms, including uncheckable "
+            "and manual-review atoms in the denominator."
+        ),
+    }
+
+
 def evaluate_run_report(report_path: str | Path, ground_truth: dict | None = None,
                         execution_class: str | None = None) -> dict:
     """Evaluate a saved AutoAnalyst run manifest; ledger grounding stays a separate field."""
     report = json.loads(Path(report_path).read_text(encoding="utf-8"))
     truth = ground_truth or build_sales_ground_truth()
-    claims = evaluate_report_claims(extract_report_claims(report.get("narrative", {})), truth)
+    claims = evaluate_atomic_report_claims(extract_report_claims(report.get("narrative", {})), truth)
     verification = report.get("verification", {})
     semantic = verification.get("semantic_checks", [])
     semantic_counts = {status: sum(item.get("status") == status for item in semantic)
